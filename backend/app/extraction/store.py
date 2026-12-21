@@ -1,10 +1,32 @@
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import UUID
 
 from supabase import Client
 
 from ..schemas import ChunkMetadata, SourceType
+
+
+def course_chunk_metadata(row: dict[str, object], project_id: str) -> ChunkMetadata:
+    ingested_at = row.get("ingested_at")
+    if isinstance(ingested_at, str):
+        ingested_at = datetime.fromisoformat(ingested_at.replace("Z", "+00:00"))
+    elif not isinstance(ingested_at, datetime):
+        ingested_at = datetime.now()
+    document_format = str(row.get("document_format") or "unknown")
+    return ChunkMetadata(
+        source_type=SourceType.COURSE,
+        source_id=str(row["course_id"]),
+        project_id=project_id,
+        doc_version=f"{document_format}-v1",
+        page_number=row.get("page_number") if isinstance(row.get("page_number"), int) else None,
+        chunk_index=row.get("chunk_index") if isinstance(row.get("chunk_index"), int) else None,
+        locator_type=row.get("locator_type"),
+        locator=str(row["locator"]) if row.get("locator") is not None else None,
+        source_order=row.get("source_order") if isinstance(row.get("source_order"), int) else None,
+        ingested_at=ingested_at,
+    )
 
 
 def project_course_chunks(client: Client, project_id: str) -> list[tuple[str, ChunkMetadata]]:
@@ -25,18 +47,7 @@ def project_course_chunks(client: Client, project_id: str) -> list[tuple[str, Ch
         )
         rows = response.data or []
         result.extend(
-            (row["text"], ChunkMetadata(
-                source_type=SourceType.COURSE,
-                source_id=row["course_id"],
-                project_id=project_id,
-                doc_version=f"{row['document_format']}-v1",
-                page_number=row["page_number"],
-                chunk_index=row["chunk_index"],
-                locator_type=row["locator_type"],
-                locator=row["locator"],
-                source_order=row["source_order"],
-                ingested_at=row["ingested_at"],
-            ))
+            (str(row["text"]), course_chunk_metadata(row, project_id))
             for row in rows
         )
         if len(rows) < batch_size:

@@ -102,6 +102,7 @@ class FakeSupabaseClient:
             "chunks": FakeQuery([]),
             "architecture_knowledge_chunks": FakeQuery([]),
             "project_course_chunks": FakeQuery([]),
+            "search_project_course_chunks": FakeQuery([]),
         }
         self.rpc_calls = []
 
@@ -257,3 +258,46 @@ def test_supabase_store_reads_structural_course_locations(monkeypatch: pytest.Mo
 
     assert image_chunks[0][1].locator_type == "image"
     assert image_chunks[0][1].doc_version == "png-v1"
+
+
+def test_supabase_store_calls_project_scoped_hybrid_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_client = FakeSupabaseClient()
+    project_id = "00000000-0000-0000-0000-000000000001"
+    fake_client.queries["search_project_course_chunks"].rows = [{
+        "text": "Le plan organise les volumes.",
+        "course_id": "00000000-0000-0000-0000-000000000002",
+        "page_number": 4,
+        "chunk_index": 1,
+        "locator_type": "page",
+        "locator": "Page 4",
+        "source_order": 4,
+        "document_format": "pdf",
+        "ingested_at": "2026-10-28T00:00:00+00:00",
+        "score": 0.8,
+    }]
+    monkeypatch.setattr(chunk_store_module, "create_client", lambda url, key: fake_client)
+    settings = Settings("https://example.supabase.co", "test-key", "chunks", "test-model")
+    store = SupabaseChunkStore(settings, "user-jwt")
+
+    results = store.search_hybrid_course_chunks(
+        project_id,
+        "plan volumes",
+        [0.1, -0.2],
+        "test-model",
+        12,
+    )
+
+    assert fake_client.rpc_calls == [(
+        "search_project_course_chunks",
+        {
+            "target_project_id": project_id,
+            "query_text": "plan volumes",
+            "query_embedding": [0.1, -0.2],
+            "query_model": "test-model",
+            "match_count": 12,
+        },
+    )]
+    assert fake_client.postgrest.token == "user-jwt"
+    assert results[0].metadata.page_number == 4
+    assert results[0].metadata.locator == "Page 4"
+    assert results[0].score == 0.8

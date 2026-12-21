@@ -1,6 +1,6 @@
 import { supabase } from "../../supabase";
 
-export type ExtractionStatus = "pending" | "extracted" | "failed" | "unsupported";
+export type ExtractionStatus = "pending" | "extracted" | "failed" | "unsupported" | "image_only";
 export type ExtractionPageReport = {
   locator_type: "page" | "image";
   locator: string;
@@ -46,12 +46,31 @@ export type CourseRow = {
   extraction_report: ExtractionReport | null;
 };
 
+export const courseStudyYears = ["1re année", "2e année", "3e année", "4e année", "5e année", "6e année", "Transversale", "Non précisée"];
+export const courseSubjectCatalog = [
+  "Projet",
+  "Histoire et théorie",
+  "Construction",
+  "Structure",
+  "Sciences et techniques",
+  "Représentation",
+  "Urbanisme et paysage",
+  "Environnement",
+  "Transversal",
+  "Autre",
+];
+
+export function courseNameFromFile(fileName: string): string {
+  return fileName.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim() || "Cours sans titre";
+}
+
 export const courseColumns = "id, title, course, subject, study_year, storage_path, content_type, file_size, created_at, extraction_status, extraction_error, extraction_report";
 export const extractionLabels: Record<ExtractionStatus, string> = {
   pending: "Extraction en attente",
   extracted: "Texte extrait",
   failed: "Extraction en échec",
   unsupported: "Format non pris en charge",
+  image_only: "Image conservée · sans texte OCR",
 };
 export const extractableContentTypes = new Set([
   "application/pdf",
@@ -78,10 +97,14 @@ const courseMimeTypes: Record<string, string> = {
 };
 
 export function mapCourse(row: CourseRow): CourseDocument {
+  const storedCourseName = row.course.trim();
+  const courseName = storedCourseName && storedCourseName !== "À classer" && storedCourseName !== row.subject
+    ? storedCourseName
+    : courseNameFromFile(row.title);
   return {
     id: row.id,
     title: row.title,
-    course: row.course,
+    course: courseName,
     subject: row.subject,
     studyYear: row.study_year,
     meta: `${(row.file_size / (1024 * 1024)).toFixed(1)} Mo · Ajouté le ${new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short" }).format(new Date(row.created_at))}`,
@@ -108,7 +131,7 @@ export async function uploadCourse(file: File, userId: string, subject: string, 
 
   const { data, error } = await supabase.from("user_courses").insert({
     title: file.name,
-    course: subject,
+    course: courseNameFromFile(file.name),
     subject,
     study_year: studyYear,
     storage_path: storagePath,

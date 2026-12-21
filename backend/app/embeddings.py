@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from math import isfinite
 from typing import Any, Sequence
 
@@ -44,3 +45,8 @@ class FastEmbedEmbeddingProvider:
         if any(not isfinite(value) for vector in embeddings for value in vector):
             raise EmbeddingProviderError("FastEmbed returned a non-finite value.")
         return embeddings
+
+
+@lru_cache(maxsize=4)
+def get_embedding_provider(model: str = DEFAULT_EMBEDDING_MODEL) -> FastEmbedEmbeddingProvider:
+    return FastEmbedEmbeddingProvider(model=model)

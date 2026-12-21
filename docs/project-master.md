@@ -101,11 +101,12 @@ Voir [roadmap](roadmap.md).
 - distinction obligatoire entre cours, règle générale et source locale
 
 ## 12. Prochaines étapes
-1. figer l'arborescence du workspace
-2. définir le MVP en détail
-3. créer le board Trello via MCP
-4. générer les premiers tickets
-5. démarrer l'implémentation du socle technique
+Le socle local, l'authentification, les projets/cours privés et l'extraction documentaire sont en place. Le chat est maintenant raccordé à l'API assistant v1 en mode recherche lexicale sourcée, sans modèle génératif.
+
+1. Valider l'incrément chat retrieval sur le ticket Trello dédié.
+2. Décider du fournisseur LLM, du modèle, des coûts et des règles de confidentialité avant d'implémenter la génération.
+3. Ajouter génération et retrieval vectoriel en conservant la provenance et le format de réponse défini au MVP.
+4. Reprendre ensuite l'historique persistant, les synthèses/quiz et la vision dans des tickets distincts.
 
 ## 13. Modèle d'équipe multi-agents
 Le projet fonctionne avec trois rôles principaux :

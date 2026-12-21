@@ -57,6 +57,11 @@ Aucune phase suivante ne démarre avant validation du socle précédent.
 - Organisation du nouveau code par fonctionnalité : `app/extraction/`, `app/upload/`, `frontend/src/features/extraction/` et `frontend/src/features/upload/`.
 - Incrément multi-format livré : extraction automatique PDF/DOC/DOCX/PPT/PPTX/EPUB/images, provenance typée page/section/diapositive/chapitre/image, OCR local des pages scannées et des images. DOC/PPT nécessitent LibreOffice côté serveur.
 - La feature 3.1.3 reste en cours : métriques de confiance OCR, rapports par page et traitement asynchrone sous limites CPU/mémoire restent à livrer. Le chat, les synthèses et les embeddings ne sont pas branchés par cet incrément.
+- 2026-10-30 : le chat frontend est raccordé à l'endpoint assistant v1 existant. Une question authentifiée sur un projet retourne les trois rubriques et les extraits/citations disponibles; l'essai navigateur avec un cours associé et le build frontend passent.
+- Correctif chat : la question utilisateur est conservée lorsque la réponse API est ajoutée. Tests backend ciblés : IDs de citations attendus, classement du document pertinent et exclusion des chunks d'un autre projet.
+- 2026-10-30 : bibliothèque cours clarifiée : `course` (nom du cours) est distinct de `subject` (matière) et du nom de fichier. Le nom est prérempli depuis le fichier et modifiable; la matière utilise un catalogue réutilisable avec compatibilité des valeurs déjà présentes; les années vont de la 1re à la 6e. Champs existants de type texte, aucune migration de schéma requise.
+- Décision UX : la matière et l’année ne sont plus demandées avant l’upload. Les valeurs provisoires restent « À classer » / « Non précisée » et le tableau permet le classement par document, y compris pour un lot de fichiers hétérogènes.
+- Limite explicite : l'endpoint utilise un score lexical et des textes de repli déterministes. Aucun modèle génératif n'est branché; l'intégration UI ne clôt donc ni l'Epic 4.1 ni le RAG vectoriel/génératif prévu par le MVP.
 
 ## Proposition de lots multi-format
 1. Finir 3.1.3 : mesurer la confiance et la qualité OCR, gérer orientation/langues et erreurs par page ; limiter les ressources et préparer le traitement asynchrone.

@@ -79,3 +79,42 @@ def retrieve_chunks(
         reverse=True,
     )
     return scored[: query.top_k]
+
+
+def reciprocal_rank_fusion(
+    ranked_lists: Iterable[Iterable[RetrievedChunk]],
+    top_k: int,
+    rank_constant: int = 60,
+) -> List[RetrievedChunk]:
+    lists = [list(items) for items in ranked_lists]
+    active_lists = [items for items in lists if items]
+    if not active_lists:
+        return []
+
+    fused: dict[tuple[object, ...], tuple[RetrievedChunk, float]] = {}
+    for items in active_lists:
+        seen: set[tuple[object, ...]] = set()
+        for rank, item in enumerate(items, start=1):
+            key = (
+                item.metadata.source_type,
+                item.metadata.source_id,
+                item.metadata.project_id,
+                item.metadata.page_number,
+                item.metadata.locator_type,
+                item.metadata.locator,
+                item.metadata.chunk_index,
+                item.text,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            previous = fused.get(key)
+            fused[key] = (item, (previous[1] if previous else 0.0) + 1 / (rank_constant + rank))
+
+    maximum_score = len(active_lists) / (rank_constant + 1)
+    ranked = [
+        item.model_copy(update={"score": min(1.0, score / maximum_score)})
+        for item, score in fused.values()
+    ]
+    ranked.sort(key=lambda item: item.score, reverse=True)
+    return ranked[:top_k]

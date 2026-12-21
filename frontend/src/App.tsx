@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowDownLeft,
   ArrowLeft,
@@ -15,12 +15,12 @@ import {
   FolderKanban,
   GraduationCap,
   HardDriveDownload,
-  LayoutGrid,
   LibraryBig,
   LogOut,
   Menu,
   MessageSquareText,
   MoreHorizontal,
+  Paperclip,
   Plus,
   Search,
   Send,
@@ -34,12 +34,18 @@ import type { Session } from "@supabase/supabase-js";
 
 import AuthScreen from "./AuthScreen";
 import { supabase } from "./supabase";
-import { courseColumns, extractionLabels, mapCourse, uploadCourse, type CourseDocument, type CourseRow } from "./features/upload/courses";
-import { extractCourse } from "./features/extraction/courses";
+import { courseColumns, courseNameFromFile, courseSubjectCatalog, courseStudyYears, extractionLabels, mapCourse, uploadCourse, type CourseDocument, type CourseRow } from "./features/upload/courses";
+import { mapProjectDocument, projectDocumentColumns, uploadProjectDocument, type ProjectDocument, type ProjectDocumentRow } from "./features/upload/projects";
+import { backfillCourseEmbeddings, extractCourse } from "./features/extraction/courses";
 import CourseExtractionStatus from "./features/extraction/CourseExtractionStatus";
-import CourseDocumentPreview from "./features/extraction/CourseDocumentPreview";
+import CourseExtractedText from "./features/extraction/CourseExtractedText";
+import { askAssistant, generateCourseStudy, ingestTextSource, type AssistantAnswer, type AssistantCitation, type CourseStudyMode, type CourseStudyResponse, type IngestSourceType } from "./features/assistant/api";
+import CourseStudyPanel from "./features/assistant/CourseStudyPanel";
+import { connectGoogleDrive, disconnectGoogleDrive, getGoogleDriveConfig, isGoogleDriveConfigured, prepareGoogleDrivePicker, saveGoogleDriveConfig, selectGoogleDriveFiles, type GoogleDriveConfig } from "./features/drive/googleDrive";
+import "./features/assistant/assistant.css";
 
 const assistantPortrait = new URL("../../docs/image.png", import.meta.url).href;
+const CourseDocumentPreview = lazy(() => import("./features/extraction/CourseDocumentPreview"));
 
 type Section = "chat" | "documents" | "exercises" | "notes";
 type ProjectStatus = "En cours" | "À reprendre" | "Terminé";
@@ -54,7 +60,7 @@ type Project = {
   location: string;
   term: string;
   summary: string;
-  files: { id: string; name: string; meta: string; state: string; icon: "plan" | "pdf" | "image" }[];
+  files: ProjectDocument[];
   notes: ProjectNote[];
 };
 type ProjectRow = {
@@ -68,7 +74,25 @@ type ProjectRow = {
   term: string;
   summary: string;
 };
-type ChatItem = { id: number; role: "student" | "assistant"; text: string; time: string };
+type ChatItem = { id: number; role: "student" | "assistant"; text: string; time: string; imageNames?: string[]; answer?: AssistantAnswer; error?: string };
+
+function readChatHistory(userId: string): Record<string, ChatItem[]> {
+  try {
+    const stored = window.localStorage.getItem(`archiprof:chat-history:${userId}`);
+    if (!stored) return {};
+    const parsed: unknown = JSON.parse(stored);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, ChatItem[]] =>
+      Array.isArray(entry[1]) && entry[1].every((item) =>
+        !!item && typeof item === "object" && typeof item.id === "number"
+        && (item.role === "student" || item.role === "assistant")
+        && typeof item.text === "string" && typeof item.time === "string",
+      ),
+    ));
+  } catch {
+    return {};
+  }
+}
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -86,7 +110,7 @@ function getTableSetupMessage(error: unknown, tableLabel: string, sqlFile: strin
   return message;
 }
 
-const studyYearOptions = ["1re année", "2e année", "Transversale", "Non précisée"];
+const studyYearOptions = courseStudyYears;
 
 const suggestedQuestions = [
   "Comment améliorer la lumière naturelle ?",
@@ -138,32 +162,53 @@ function ProjectArtwork({ variant = "one" }: { variant?: "one" | "two" | "three"
 }
 
 function ProjectIcon({ kind }: { kind: Project["files"][number]["icon"] }) {
-  if (kind === "plan") return <LayoutGrid size={18} />;
   if (kind === "image") return <FileImage size={18} />;
   return <FileText size={18} />;
+}
+
+function citationSourceTitle(citation: AssistantCitation, generalCourses: CourseDocument[], sectionTitle: string) {
+  const course = generalCourses.find((item) => item.id === citation.source_id);
+  if (course) return course.title;
+  const enteredTitle = citation.source_id.replace(/ \[archiprof:[a-f0-9-]+\]$/i, "").trim();
+  if (enteredTitle !== citation.source_id) return enteredTitle;
+  return sectionTitle === "Source réglementaire locale" ? "Référence réglementaire locale" : "Référence générale";
 }
 
 function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut }: { displayName: string; greetingName: string | null; userEmail: string; userId: string; onSignOut: () => void }) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(true);
   const [projectsError, setProjectsError] = useState("");
+  const [projectDocumentsError, setProjectDocumentsError] = useState("");
   const [projectsReloadKey, setProjectsReloadKey] = useState(0);
   const [projectSaving, setProjectSaving] = useState(false);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const activeProjectIdRef = useRef(activeProjectId);
   const [showCourseLibrary, setShowCourseLibrary] = useState(false);
+  const [showGoogleSettings, setShowGoogleSettings] = useState(false);
+  const [googleAccountEmail, setGoogleAccountEmail] = useState<string | null>(null);
+  const [googleAccountBusy, setGoogleAccountBusy] = useState(false);
+  const [googleAccountError, setGoogleAccountError] = useState("");
+  const [googleDriveConfig, setGoogleDriveConfig] = useState<GoogleDriveConfig>(getGoogleDriveConfig);
+  const [googleDriveConfigSaving, setGoogleDriveConfigSaving] = useState(false);
   const [reviewingCourseId, setReviewingCourseId] = useState<string | null>(null);
   const [generalCourses, setGeneralCourses] = useState<CourseDocument[]>([]);
   const [coursesLoading, setCoursesLoading] = useState(true);
   const [coursesError, setCoursesError] = useState("");
   const [coursesReloadKey, setCoursesReloadKey] = useState(0);
   const [courseSaving, setCourseSaving] = useState(false);
+  const [driveImporting, setDriveImporting] = useState(false);
+  const [drivePickerReady, setDrivePickerReady] = useState(false);
   const [extractingCourseIds, setExtractingCourseIds] = useState<string[]>([]);
   const extractionRequests = useRef(new Set<string>());
+  const [courseStudies, setCourseStudies] = useState<Record<string, CourseStudyResponse>>({});
+  const [courseStudyPendingIds, setCourseStudyPendingIds] = useState<string[]>([]);
+  const [courseStudyErrors, setCourseStudyErrors] = useState<Record<string, string>>({});
+  const courseStudyRequests = useRef(new Set<string>());
+  const [indexingCourseIds, setIndexingCourseIds] = useState<string[]>([]);
+  const embeddingBackfillRequests = useRef(new Set<string>());
   const [courseSearch, setCourseSearch] = useState("");
   const [courseSubjectFilter, setCourseSubjectFilter] = useState("all");
   const [courseYearFilter, setCourseYearFilter] = useState("all");
-  const [newCourseSubject, setNewCourseSubject] = useState("À classer");
-  const [newCourseYear, setNewCourseYear] = useState("Non précisée");
   const [courseContextByProject, setCourseContextByProject] = useState<Record<string, string[]>>({});
   const [newSummary, setNewSummary] = useState("");
   const [newProjectCourseIds, setNewProjectCourseIds] = useState<string[]>([]);
@@ -176,18 +221,46 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [toast, setToast] = useState("");
   const [question, setQuestion] = useState("");
+  const [chatImages, setChatImages] = useState<File[]>([]);
   const [chat, setChat] = useState<ChatItem[]>([]);
-  const [chatByProject, setChatByProject] = useState<Record<string, ChatItem[]>>({});
+  const [chatByProject, setChatByProject] = useState<Record<string, ChatItem[]>>(() => readChatHistory(userId));
+  const [chatPendingProjectId, setChatPendingProjectId] = useState<string | null>(null);
   const [fileSearch, setFileSearch] = useState("");
+  const [sourceSaving, setSourceSaving] = useState(false);
+  const [projectUploadBusy, setProjectUploadBusy] = useState(false);
   const [showAllHistory, setShowAllHistory] = useState(false);
   const [exerciseAnswer, setExerciseAnswer] = useState("");
   const [exerciseSubmitted, setExerciseSubmitted] = useState(false);
+
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+    setChatImages([]);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    let active = true;
+    setDrivePickerReady(false);
+    if (!isGoogleDriveConfigured()) return () => { active = false; };
+    void prepareGoogleDrivePicker()
+      .catch(() => undefined)
+      .finally(() => { if (active) setDrivePickerReady(true); });
+    return () => { active = false; };
+  }, [googleDriveConfig]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(`archiprof:chat-history:${userId}`, JSON.stringify(chatByProject));
+    } catch {
+      showToast("L’historique n’a pas pu être enregistré sur cet appareil.");
+    }
+  }, [chatByProject, userId]);
 
   useEffect(() => {
     let isCurrent = true;
     async function loadProjects() {
       setProjectsLoading(true);
       setProjectsError("");
+      setProjectDocumentsError("");
       try {
         if (!supabase) throw new Error("La connexion à Supabase n’est pas configurée.");
         const { data, error } = await supabase
@@ -195,7 +268,33 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
           .select("id, name, project_type, status, updated_at, progress, location, term, summary")
           .order("updated_at", { ascending: false });
         if (error) throw error;
-        if (isCurrent) setProjects((data ?? []).map((row) => mapProject(row as ProjectRow)));
+        const mappedProjects = (data ?? []).map((row) => mapProject(row as ProjectRow));
+        if (!mappedProjects.length) {
+          if (isCurrent) setProjects([]);
+          return;
+        }
+        const { data: documentRows, error: documentError } = await supabase
+          .from("project_documents")
+          .select(projectDocumentColumns)
+          .in("project_id", mappedProjects.map((project) => project.id))
+          .order("created_at", { ascending: false });
+        if (!isCurrent) return;
+        if (documentError) {
+          setProjects(mappedProjects);
+          setProjectDocumentsError(getTableSetupMessage(documentError, "des documents de projet", "project_documents.sql"));
+        } else {
+          const documentsByProject = new Map<string, ProjectDocument[]>();
+          for (const row of documentRows ?? []) {
+            const document = mapProjectDocument(row as ProjectDocumentRow);
+            const projectDocuments = documentsByProject.get((row as ProjectDocumentRow).project_id) ?? [];
+            projectDocuments.push(document);
+            documentsByProject.set((row as ProjectDocumentRow).project_id, projectDocuments);
+          }
+          setProjects(mappedProjects.map((project) => ({
+            ...project,
+            files: documentsByProject.get(project.id) ?? [],
+          })));
+        }
       } catch (error) {
         if (isCurrent) {
           setProjectsError(getTableSetupMessage(error, "des projets", "projects.sql"));
@@ -278,6 +377,7 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   function openProject(projectId: string) {
     setActiveProjectId(projectId);
     setShowCourseLibrary(false);
+    setShowGoogleSettings(false);
     setReviewingCourseId(null);
     setSection("chat");
     const project = projects.find((item) => item.id === projectId);
@@ -294,13 +394,56 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   function openProjects() {
     setActiveProjectId(null);
     setShowCourseLibrary(false);
+    setShowGoogleSettings(false);
     setReviewingCourseId(null);
   }
 
   function openCourseLibrary() {
     setActiveProjectId(null);
     setShowCourseLibrary(true);
+    setShowGoogleSettings(false);
     setReviewingCourseId(null);
+  }
+
+  function openGoogleSettings() {
+    setActiveProjectId(null);
+    setShowCourseLibrary(false);
+    setShowGoogleSettings(true);
+    setReviewingCourseId(null);
+  }
+
+  async function connectGoogleAccount() {
+    setGoogleAccountBusy(true);
+    setGoogleAccountError("");
+    try {
+      setGoogleAccountEmail(await connectGoogleDrive());
+    } catch (error) {
+      setGoogleAccountError(getErrorMessage(error));
+    } finally {
+      setGoogleAccountBusy(false);
+    }
+  }
+
+  async function updateGoogleDriveConfig(config: GoogleDriveConfig) {
+    setGoogleDriveConfigSaving(true);
+    setGoogleAccountError("");
+    try {
+      await disconnectGoogleDrive();
+      saveGoogleDriveConfig(config);
+      setGoogleDriveConfig({ clientId: config.clientId.trim(), apiKey: config.apiKey.trim(), appId: config.appId.trim() });
+      setGoogleAccountEmail(null);
+    } catch (error) {
+      setGoogleAccountError(`Configuration non enregistrée : ${getErrorMessage(error)}`);
+    } finally {
+      setGoogleDriveConfigSaving(false);
+    }
+  }
+
+  async function disconnectGoogleAccount() {
+    setGoogleAccountBusy(true);
+    await disconnectGoogleDrive();
+    setGoogleAccountEmail(null);
+    setGoogleAccountBusy(false);
   }
 
   async function createProject(event: FormEvent<HTMLFormElement>) {
@@ -352,40 +495,138 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
     }
   }
 
-  function addQuestion(event: FormEvent<HTMLFormElement>) {
+  async function addQuestion(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const text = question.trim();
-    if (!text) return;
+    const questionText = question.trim();
+    const images = chatImages;
+    if ((!questionText && !images.length) || !activeProjectId || chatPendingProjectId) return;
+    const text = questionText || "Analyse cette image pour mon projet.";
+    const projectId = activeProjectId;
     const time = new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit" }).format(new Date());
-    const selectedCourseIds = activeProjectId ? courseContextByProject[activeProjectId] ?? [] : [];
-    const studentMessage: ChatItem = { id: Date.now(), role: "student", text, time };
-    const demoReply: ChatItem = {
-      id: Date.now() + 1,
-      role: "assistant",
-      text: `Réponse de démonstration : ${selectedCourseIds.length ? "les cours généraux sélectionnés seraient ajoutés au contexte du projet." : "aucun cours général n’est ajouté au contexte de ce projet."} Aucune réponse IA n’est générée pour le moment.`,
-      time,
-    };
-    if (!activeProjectId) return;
-    const updatedChat = [...chat, studentMessage, demoReply];
-    setChat(updatedChat);
-    setChatByProject((items) => ({ ...items, [activeProjectId]: updatedChat }));
+    const studentMessage: ChatItem = { id: Date.now(), role: "student", text, time, imageNames: images.map((image) => image.name) };
+    const pendingChat = [...chat, studentMessage];
+    setChat(pendingChat);
+    setChatByProject((items) => ({ ...items, [projectId]: pendingChat }));
     setQuestion("");
-    window.setTimeout(() => document.getElementById(`message-${demoReply.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 30);
+    setChatPendingProjectId(projectId);
+    try {
+      const projectContext = activeProject ? {
+        name: activeProject.name,
+        project_type: activeProject.type,
+        location: activeProject.location || null,
+        summary: activeProject.summary,
+      } : undefined;
+      const answer = await askAssistant(text, projectId, projectContext, images);
+      setChatImages([]);
+      const assistantMessage: ChatItem = {
+        id: Date.now(),
+        role: "assistant",
+        text: answer.generation_status === "generated"
+          ? "Réponse générée pour ce projet."
+          : answer.generation_status === "no_sources"
+            ? "Aucune source pertinente n’a été retrouvée."
+            : "Voici les passages retrouvés. Aucun modèle génératif n’a été utilisé.",
+        time,
+        answer,
+      };
+      const updatedChat = [...pendingChat, assistantMessage];
+      setChatByProject((items) => ({ ...items, [projectId]: updatedChat }));
+      if (activeProjectIdRef.current === projectId) {
+        setChat(updatedChat);
+        window.setTimeout(() => document.getElementById(`message-${assistantMessage.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 30);
+      }
+    } catch (error) {
+      const assistantMessage: ChatItem = {
+        id: Date.now(),
+        role: "assistant",
+        text: "La recherche n’a pas abouti.",
+        time,
+        error: getErrorMessage(error),
+      };
+      const updatedChat = [...pendingChat, assistantMessage];
+      setChatByProject((items) => ({ ...items, [projectId]: updatedChat }));
+      if (activeProjectIdRef.current === projectId) setChat(updatedChat);
+    } finally {
+      setChatPendingProjectId(null);
+    }
   }
 
-  function addFiles(files: FileList | null) {
+  function addChatImages(files: FileList | null) {
+    if (!files?.length) return;
+    const accepted: File[] = [];
+    for (const file of Array.from(files)) {
+      if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 5 * 1024 * 1024) {
+        showToast("Choisis une image JPEG, PNG ou WebP de 5 Mo maximum.");
+      } else {
+        accepted.push(file);
+      }
+    }
+    const remaining = Math.max(0, 3 - chatImages.length);
+    if (accepted.length > remaining) showToast("Trois images maximum par question.");
+    setChatImages((current) => [...current, ...accepted.slice(0, remaining)]);
+  }
+
+  async function attachProjectImage(file: ProjectDocument) {
+    if (file.fileSize > 5 * 1024 * 1024) {
+      showToast("Cette image dépasse la limite d’analyse de 5 Mo.");
+      return;
+    }
+    if (chatImages.length >= 3) {
+      showToast("Trois images maximum par question.");
+      return;
+    }
+    if (!supabase) {
+      showToast("Connexion au stockage indisponible.");
+      return;
+    }
+    try {
+      const { data, error } = await supabase.storage.from("project-documents").download(file.storagePath);
+      if (error) throw error;
+      setChatImages((current) => [...current, new File([data], file.name, { type: file.contentType })].slice(0, 3));
+      selectSection("chat");
+      showToast(`${file.name} est jointe à ta prochaine question.`);
+    } catch (error) {
+      showToast(`Image indisponible : ${getErrorMessage(error)}`);
+    }
+  }
+
+  async function addFiles(files: FileList | null) {
     if (!files?.length || !activeProject) return;
-    const additions = Array.from(files).map((file, index) => ({
-      id: `local-${Date.now()}-${index}`,
-      name: file.name,
-      meta: `Fichier local · ${(file.size / (1024 * 1024)).toFixed(1)} Mo`,
-      state: "Sélectionné · non envoyé",
-      icon: file.type.startsWith("image/") ? "image" as const : "pdf" as const,
-    }));
-    setProjects((items) => items.map((project) => project.id === activeProject.id
-      ? { ...project, files: [...additions, ...project.files] }
-      : project));
-    showToast("Fichier ajouté à la maquette uniquement — aucun envoi effectué");
+    setProjectUploadBusy(true);
+    const additions: ProjectDocument[] = [];
+    const errors: string[] = [];
+    for (const file of Array.from(files)) {
+      try {
+        additions.push(await uploadProjectDocument(file, userId, activeProject.id));
+      } catch (error) {
+        errors.push(`${file.name} : ${getErrorMessage(error)}`);
+      }
+    }
+    if (additions.length) {
+      setProjects((items) => items.map((project) => project.id === activeProject.id
+        ? { ...project, files: [...additions, ...project.files] }
+        : project));
+    }
+    if (errors.length) showToast(`Échec d’envoi : ${errors[0]}`);
+    else showToast(`${additions.length} fichier${additions.length > 1 ? "s" : ""} enregistré${additions.length > 1 ? "s" : ""} dans le projet.`);
+    setProjectUploadBusy(false);
+  }
+
+  async function addTextSource(input: { title: string; text: string; sourceType: IngestSourceType; locality: string }) {
+    if (!activeProject) return;
+    setSourceSaving(true);
+    try {
+      const result = await ingestTextSource({
+        projectId: activeProject.id,
+        title: input.title,
+        text: input.text,
+        sourceType: input.sourceType,
+        locality: input.locality,
+      });
+      showToast(`${result.inserted} passage(s) ajouté(s) aux sources du projet.`);
+    } finally {
+      setSourceSaving(false);
+    }
   }
 
   async function runCourseExtraction(id: string) {
@@ -407,28 +648,80 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
     }
   }
 
-  async function addGeneralCourseFiles(files: FileList | null) {
+  async function runCourseStudy(id: string, mode: CourseStudyMode) {
+    if (courseStudyRequests.current.has(id)) return;
+    courseStudyRequests.current.add(id);
+    setCourseStudyPendingIds((ids) => [...ids, id]);
+    setCourseStudyErrors((errors) => { const next = { ...errors }; delete next[id]; return next; });
+    setCourseStudies((studies) => { const next = { ...studies }; delete next[id]; return next; });
+    try {
+      const result = await generateCourseStudy(id, mode);
+      setCourseStudies((studies) => ({ ...studies, [id]: result }));
+    } catch (error) {
+      setCourseStudyErrors((errors) => ({ ...errors, [id]: getErrorMessage(error) }));
+    } finally {
+      courseStudyRequests.current.delete(id);
+      setCourseStudyPendingIds((ids) => ids.filter((courseId) => courseId !== id));
+    }
+  }
+
+  async function runCourseEmbeddingBackfill(id: string) {
+    if (embeddingBackfillRequests.current.has(id)) return;
+    embeddingBackfillRequests.current.add(id);
+    setIndexingCourseIds((ids) => [...ids, id]);
+    try {
+      let offset = 0;
+      let embeddedCount = 0;
+      while (true) {
+        const result = await backfillCourseEmbeddings(id, offset);
+        embeddedCount += result.embedded_count;
+        if (!result.has_more || result.next_offset === null) break;
+        offset = result.next_offset;
+      }
+      showToast(embeddedCount > 0
+        ? `${embeddedCount} passage(s) indexé(s) pour la recherche.`
+        : "Ce cours est déjà indexé pour la recherche.");
+    } catch (error) {
+      showToast(`Indexation impossible : ${getErrorMessage(error)}`);
+    } finally {
+      embeddingBackfillRequests.current.delete(id);
+      setIndexingCourseIds((ids) => ids.filter((courseId) => courseId !== id));
+    }
+  }
+
+  async function addGeneralCourseFiles(files: FileList | File[] | null, projectId?: string) {
     if (!files?.length) return;
     if (!supabase) {
       showToast("La connexion à Supabase n’est pas disponible.");
       return;
     }
-    const subject = newCourseSubject.trim() || "À classer";
     let uploaded = 0;
     let failedUploads = 0;
+    let failedAssociations = 0;
     setCourseSaving(true);
     try {
       for (const file of Array.from(files)) {
         try {
-          const course = await uploadCourse(file, userId, subject, newCourseYear);
+          const course = await uploadCourse(file, userId, "À classer", "Non précisée");
           uploaded += 1;
           setGeneralCourses((items) => [course, ...items]);
+          if (projectId) {
+            const { error: linkError } = await supabase.from("project_course_links").insert({ project_id: projectId, course_id: course.id });
+            if (linkError) failedAssociations += 1;
+            else setCourseContextByProject((items) => ({
+              ...items,
+              [projectId]: [...new Set([...(items[projectId] ?? []), course.id])],
+            }));
+          }
           await runCourseExtraction(course.id);
         } catch {
           failedUploads += 1;
         }
       }
-      showToast(failedUploads ? `${uploaded} cours ajouté(s), ${failedUploads} échec(s) d’envoi.` : `${uploaded} cours ajouté(s).`);
+      const messages = [`${uploaded} cours importé(s).`];
+      if (failedUploads) messages.push(`${failedUploads} échec(s) d’import.`);
+      if (failedAssociations) messages.push(`${failedAssociations} cours non associé(s) au projet.`);
+      showToast(messages.join(" "));
     } catch (error) {
       const message = error instanceof Error ? error.message : "Erreur inconnue";
       showToast(`Envoi interrompu : ${message}`);
@@ -437,14 +730,34 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
     }
   }
 
-  async function updateGeneralCourseClassification(id: string, subject: string, studyYear: string) {
-    const cleanSubject = subject.trim() || "À classer";
+  async function importDriveFiles(projectId?: string) {
+    if (!isGoogleDriveConfigured()) {
+      openGoogleSettings();
+      showToast("Configure l’intégration dans l’écran Compte Google pour continuer.");
+      return;
+    }
+    setDriveImporting(true);
+    try {
+      const files = await selectGoogleDriveFiles();
+      if (files.length) await addGeneralCourseFiles(files, projectId);
+    } catch (error) {
+      showToast(`Import Drive impossible : ${getErrorMessage(error)}`);
+    } finally {
+      setDriveImporting(false);
+    }
+  }
+
+  async function updateGeneralCourseClassification(id: string, subject: string, studyYear: string, courseName?: string) {
+    const course = generalCourses.find((item) => item.id === id);
+    if (!course) return;
+    const cleanCourseName = courseName?.trim() || course.course || courseNameFromFile(course.title);
+    const cleanSubject = subject.trim() || course.subject;
     setGeneralCourses((items) => items.map((course) => course.id === id
-      ? { ...course, course: cleanSubject, subject: cleanSubject, studyYear }
+      ? { ...course, course: cleanCourseName, subject: cleanSubject, studyYear }
       : course));
     if (!supabase) return;
     const { error } = await supabase.from("user_courses").update({
-      course: cleanSubject,
+      course: cleanCourseName,
       subject: cleanSubject,
       study_year: studyYear,
     }).eq("id", id);
@@ -527,6 +840,7 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
         <div className="topbar-right">
           <span className="demo-pill"><span /> MODE DÉMONSTRATION</span>
           <button className="help-button" type="button" onClick={() => showToast("Centre d’aide : bientôt disponible")} aria-label="Aide"><CircleHelp size={18} /></button>
+          <button className="secondary-button topbar-google-button" type="button" onClick={openGoogleSettings}><HardDriveDownload size={15} /><span>Google Drive</span></button>
           <button className="profile-chip authenticated-profile" type="button" onClick={onSignOut} aria-label={`Se déconnecter de ${displayName}`} title={userEmail}>
             <span className="profile-avatar">{displayName.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase()}</span><span className="profile-name">{displayName}</span><LogOut size={15} />
           </button>
@@ -536,7 +850,9 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
 
       <main className="main-frame">
         {!activeProject ? (
-          showCourseLibrary ? (
+          showGoogleSettings ? (
+            <GoogleDriveSettingsView configured={isGoogleDriveConfigured()} ready={drivePickerReady} config={googleDriveConfig} configSaving={googleDriveConfigSaving} email={googleAccountEmail} busy={googleAccountBusy} error={googleAccountError} onBack={openProjects} onConnect={() => { void connectGoogleAccount(); }} onDisconnect={() => { void disconnectGoogleAccount(); }} onSaveConfig={(config) => { void updateGoogleDriveConfig(config); }} />
+          ) : showCourseLibrary ? (
             <GeneralCoursesView
               courses={visibleGeneralCourses}
               allCourses={generalCourses}
@@ -546,25 +862,28 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
               search={courseSearch}
               subjectFilter={courseSubjectFilter}
               yearFilter={courseYearFilter}
-              newSubject={newCourseSubject}
-              newYear={newCourseYear}
               reviewingCourse={generalCourses.find((course) => course.id === reviewingCourseId) ?? null}
               onSearch={setCourseSearch}
               onSubjectFilter={setCourseSubjectFilter}
               onYearFilter={setCourseYearFilter}
-              onNewSubject={setNewCourseSubject}
-              onNewYear={setNewCourseYear}
               onFiles={addGeneralCourseFiles}
+              onImportDrive={() => { void importDriveFiles(); }}
+              driveImporting={driveImporting || (isGoogleDriveConfigured() && !drivePickerReady)}
               onSaveClassification={updateGeneralCourseClassification}
               onDownload={downloadGeneralCourse}
               onDelete={deleteGeneralCourse}
               onReview={setReviewingCourseId}
               onBack={openProjects}
               onExitReview={() => setReviewingCourseId(null)}
-              onToast={showToast}
               onRetry={() => setCoursesReloadKey((key) => key + 1)}
               onExtract={runCourseExtraction}
+              onIndex={runCourseEmbeddingBackfill}
+              onStudy={runCourseStudy}
+              study={reviewingCourseId ? courseStudies[reviewingCourseId] ?? null : null}
+              studyBusy={reviewingCourseId ? courseStudyPendingIds.includes(reviewingCourseId) : false}
+              studyError={reviewingCourseId ? courseStudyErrors[reviewingCourseId] ?? "" : ""}
               extractingCourseIds={extractingCourseIds}
+              indexingCourseIds={indexingCourseIds}
             />
           ) : (
             <ProjectsHome
@@ -621,8 +940,8 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
                 </div>
               </div>
 
-              {section === "chat" && <ChatView project={activeProject} chat={chat} question={question} generalCourses={generalCourses} selectedCourseIds={courseContextByProject[activeProject.id] ?? []} onToggleCourse={(courseId) => toggleCourseContext(activeProject.id, courseId)} onQuestion={setQuestion} onSubmit={addQuestion} onNavigate={selectSection} showAllHistory={showAllHistory} onShowHistory={() => setShowAllHistory((value) => !value)} />}
-              {section === "documents" && <DocumentsView project={activeProject} files={visibleFiles} search={fileSearch} onSearch={setFileSearch} onFiles={addFiles} onConnectDrive={() => showToast("Google Drive n’est pas connecté dans ce prototype")} />}
+              {section === "chat" && <ChatView project={activeProject} chat={chat} question={question} imageFiles={chatImages} generalCourses={generalCourses} selectedCourseIds={courseContextByProject[activeProject.id] ?? []} isSubmitting={chatPendingProjectId !== null} isLoadingThisChat={chatPendingProjectId === activeProject.id} onToggleCourse={(courseId) => toggleCourseContext(activeProject.id, courseId)} onQuestion={setQuestion} onImageFiles={addChatImages} onRemoveImage={(index) => setChatImages((images) => images.filter((_, itemIndex) => itemIndex !== index))} onSubmit={addQuestion} onNavigate={selectSection} showAllHistory={showAllHistory} onShowHistory={() => setShowAllHistory((value) => !value)} />}
+              {section === "documents" && <DocumentsView project={activeProject} files={visibleFiles} linkedCourses={generalCourses.filter((course) => (courseContextByProject[activeProject.id] ?? []).includes(course.id))} search={fileSearch} onSearch={setFileSearch} onFiles={addFiles} onAddSource={addTextSource} sourceSaving={sourceSaving} uploadBusy={projectUploadBusy} documentsError={projectDocumentsError} driveImporting={driveImporting || (isGoogleDriveConfigured() && !drivePickerReady)} onImportDrive={() => { void importDriveFiles(activeProject.id); }} onReviewCourse={(courseId) => { openCourseLibrary(); setReviewingCourseId(courseId); }} onAnalyzeImage={attachProjectImage} />}
               {section === "exercises" && <ExercisesView answer={exerciseAnswer} submitted={exerciseSubmitted} onAnswer={setExerciseAnswer} onSubmit={submitExercise} />}
               {section === "notes" && <NotesView project={activeProject} onToast={showToast} />}
             </section>
@@ -635,6 +954,60 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
       {showCreate && <CreateProjectDialog name={newName} type={newType} description={newSummary} courses={visibleProjectCourses} coursesLoading={coursesLoading} coursesError={coursesError} courseSearch={projectCourseSearch} selectedCourseIds={newProjectCourseIds} saving={projectSaving} onName={setNewName} onType={setNewType} onDescription={setNewSummary} onCourseSearch={setProjectCourseSearch} onToggleCourse={(courseId) => setNewProjectCourseIds((current) => current.includes(courseId) ? current.filter((id) => id !== courseId) : [...current, courseId])} onClose={() => setShowCreate(false)} onSubmit={createProject} />}
       {toast && <div className="toast-message" role="status"><Check size={16} />{toast}</div>}
     </div>
+  );
+}
+
+function GoogleDriveSettingsView({ configured, ready, config, configSaving, email, busy, error, onBack, onConnect, onDisconnect, onSaveConfig }: {
+  configured: boolean;
+  ready: boolean;
+  config: GoogleDriveConfig;
+  configSaving: boolean;
+  email: string | null;
+  busy: boolean;
+  error: string;
+  onBack: () => void;
+  onConnect: () => void;
+  onDisconnect: () => void;
+  onSaveConfig: (config: GoogleDriveConfig) => void;
+}) {
+  const [clientId, setClientId] = useState(config.clientId);
+  const [apiKey, setApiKey] = useState(config.apiKey);
+  const [appId, setAppId] = useState(config.appId);
+
+  useEffect(() => {
+    setClientId(config.clientId);
+    setApiKey(config.apiKey);
+    setAppId(config.appId);
+  }, [config]);
+
+  return (
+    <section className="projects-home general-courses-home google-drive-settings">
+      <button className="back-projects" type="button" onClick={onBack}><ArrowLeft size={15} /> <span>Mes projets</span></button>
+      <div className="home-intro general-courses-intro">
+        <div className="eyebrow"><span className="eyebrow-line" /> CONNEXIONS</div>
+        <div className="home-heading-row"><div><h1>Compte Google<span className="hello-period">.</span></h1><p>Connecte ton compte pour importer tes documents Drive dans ta bibliothèque privée.</p></div></div>
+      </div>
+      <section className="google-drive-account-panel" aria-labelledby="google-drive-account-title">
+        <div className="google-drive-account-mark"><HardDriveDownload size={21} /></div>
+        <div className="google-drive-account-details">
+          <h2 id="google-drive-account-title">Google Drive</h2>
+          {email ? <><p className="google-drive-account-email">{email}</p><p className="google-drive-account-status"><span className="status-dot status-active" /> Compte connecté pour cette session</p></> : configured ? <p>{ready ? "Aucun compte Google connecté." : "Préparation de la connexion Google…"}</p> : <p>Renseigne les paramètres de l’application ci-dessous pour activer la connexion.</p>}
+        </div>
+        {email ? <button className="secondary-button" type="button" onClick={onDisconnect} disabled={busy}>{busy ? "Déconnexion…" : "Déconnecter"}</button> : <button className="primary-button" type="button" onClick={onConnect} disabled={!configured || !ready || busy}><HardDriveDownload size={16} /> {busy ? "Connexion…" : "Connecter un compte Google"}</button>}
+      </section>
+      <section className="google-drive-config-panel" aria-labelledby="google-drive-config-title">
+        <div><h2 id="google-drive-config-title">Configuration Google</h2><p>Ces paramètres identifient l’application, pas ton compte personnel. Ils sont enregistrés dans ce navigateur.</p></div>
+        <form onSubmit={(event) => { event.preventDefault(); onSaveConfig({ clientId, apiKey, appId }); }}>
+          <label className="google-drive-config-field"><span>Client OAuth Web</span><input value={clientId} onChange={(event) => setClientId(event.target.value)} placeholder="…apps.googleusercontent.com" autoComplete="off" required disabled={configSaving} /></label>
+          <label className="google-drive-config-field"><span>Clé API Google</span><input value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="Clé API restreinte" autoComplete="off" required disabled={configSaving} /></label>
+          <label className="google-drive-config-field"><span>Numéro du projet Google Cloud</span><input value={appId} onChange={(event) => setAppId(event.target.value)} placeholder="Ex. 123456789012" inputMode="numeric" autoComplete="off" required disabled={configSaving} /></label>
+          <button className="primary-button" type="submit" disabled={configSaving || !clientId.trim() || !apiKey.trim() || !appId.trim()}>{configSaving ? "Enregistrement…" : "Enregistrer la configuration"}</button>
+        </form>
+        <p className="google-drive-config-hint">Dans Google Cloud, active Google Picker API et Drive API. Restreins la clé API à ces API et aux domaines autorisés de ton application. N’utilise jamais de secret client dans le navigateur.</p>
+      </section>
+      {error && <div className="file-notice" role="alert"><span className="notice-icon"><CircleHelp size={16} /></span><span><b>Connexion impossible</b> · {error}</span></div>}
+      <p className="google-drive-privacy-note">L’autorisation est demandée par Google. ArchiProf ne conserve ni ton mot de passe ni le jeton d’accès après la session; seuls les fichiers que tu importes sont copiés dans ta bibliothèque privée.</p>
+    </section>
   );
 }
 
@@ -701,20 +1074,17 @@ function GeneralCoursesView({
   search,
   subjectFilter,
   yearFilter,
-  newSubject,
-  newYear,
   reviewingCourse,
   onSearch,
   onSubjectFilter,
   onYearFilter,
-  onNewSubject,
-  onNewYear,
   onFiles,
+  onImportDrive,
+  driveImporting,
   onSaveClassification,
   onReview,
   onBack,
   onExitReview,
-  onToast,
   onRetry,
   loading,
   error,
@@ -722,7 +1092,13 @@ function GeneralCoursesView({
   onDownload,
   onDelete,
   onExtract,
+  onIndex,
+  onStudy,
+  study,
+  studyBusy,
+  studyError,
   extractingCourseIds,
+  indexingCourseIds,
 }: {
   courses: CourseDocument[];
   allCourses: CourseDocument[];
@@ -732,28 +1108,34 @@ function GeneralCoursesView({
   search: string;
   subjectFilter: string;
   yearFilter: string;
-  newSubject: string;
-  newYear: string;
   reviewingCourse: CourseDocument | null;
   onSearch: (value: string) => void;
   onSubjectFilter: (value: string) => void;
   onYearFilter: (value: string) => void;
-  onNewSubject: (value: string) => void;
-  onNewYear: (value: string) => void;
   onFiles: (files: FileList | null) => void | Promise<void>;
-  onSaveClassification: (id: string, subject: string, studyYear: string) => void | Promise<void>;
+  onImportDrive: () => void;
+  driveImporting: boolean;
+  onSaveClassification: (id: string, subject: string, studyYear: string, courseName?: string) => void | Promise<void>;
   onDownload: (id: string) => void | Promise<void>;
   onDelete: (id: string) => void | Promise<void>;
   onReview: (id: string) => void;
   onBack: () => void;
   onExitReview: () => void;
-  onToast: (message: string) => void;
   onRetry: () => void;
   onExtract: (id: string) => void | Promise<void>;
+  onIndex: (id: string) => void | Promise<void>;
+  onStudy: (id: string, mode: CourseStudyMode) => void | Promise<void>;
+  study: CourseStudyResponse | null;
+  studyBusy: boolean;
+  studyError: string;
   extractingCourseIds: string[];
+  indexingCourseIds: string[];
 }) {
   const courseFileInput = useRef<HTMLInputElement>(null);
-  const subjectOptions = Array.from(new Set([...allCourses.map((course) => course.subject), "À classer"])).sort((left, right) => left.localeCompare(right, "fr"));
+  const subjectOptions = Array.from(new Set([
+    ...courseSubjectCatalog,
+    ...allCourses.map((course) => course.subject).filter((subject) => subject && subject !== "À classer"),
+  ])).sort((left, right) => left.localeCompare(right, "fr"));
 
   return (
     <section className="projects-home general-courses-home">
@@ -766,19 +1148,21 @@ function GeneralCoursesView({
         <div className="home-meta-row"><span><BookOpen size={16} /> {loading ? "…" : allCourses.length} cours</span><span className="meta-divider" /><span><FolderKanban size={16} /> Bibliothèque privée à ton compte</span></div>
       </div>
       <div className="course-add-toolbar">
-        <label className="course-field"><span>Matière du cours ajouté</span><input list="course-subject-suggestions" value={newSubject} onChange={(event) => onNewSubject(event.target.value)} placeholder="Choisir ou saisir une matière" /><datalist id="course-subject-suggestions">{subjectOptions.map((subject) => <option key={subject} value={subject} />)}</datalist></label>
-        <label className="course-field"><span>Année d’étude</span><select value={newYear} onChange={(event) => onNewYear(event.target.value)}>{studyYearOptions.map((year) => <option key={year} value={year}>{year}</option>)}</select></label>
         <label className="primary-button upload-button"><Upload size={17} /> {saving ? "Envoi…" : "Ajouter des cours"}<input ref={courseFileInput} type="file" multiple accept=".pdf,.doc,.docx,.ppt,.pptx,.epub,.png,.jpg,.jpeg,.webp" disabled={saving} onChange={(event) => { void onFiles(event.target.files); event.currentTarget.value = ""; }} /></label>
+        <button className="secondary-button" type="button" disabled={saving || driveImporting} onClick={onImportDrive}><HardDriveDownload size={16} /> {driveImporting ? "Import Drive…" : "Importer depuis Google Drive"}</button>
       </div>
       <div className="general-courses-content">
-        {error ? <div className="file-notice" role="alert"><span className="notice-icon"><CircleHelp size={16} /></span><span><b>Bibliothèque indisponible</b> · {error} <button className="text-button" type="button" onClick={onRetry}>Réessayer</button></span></div> : <div className="file-notice"><span className="notice-icon"><CircleHelp size={16} /></span><span><b>Fichiers privés</b> · Les supports sont stockés dans ton espace; leur indexation et leur analyse viendront ensuite.</span></div>}
+        {error ? <div className="file-notice" role="alert"><span className="notice-icon"><CircleHelp size={16} /></span><span><b>Bibliothèque indisponible</b> · {error} <button className="text-button" type="button" onClick={onRetry}>Réessayer</button></span></div> : <div className="file-notice"><span className="notice-icon"><CircleHelp size={16} /></span><span><b>Fichiers privés</b> · Les supports sont conservés dans ton espace; leur texte peut être indexé après extraction.</span></div>}
         {reviewingCourse ? (
           <section className="course-review-panel">
             <button className="text-button" type="button" onClick={onExitReview}><ArrowLeft size={15} /> Tous les cours</button>
             <div className="feature-page-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> {reviewingCourse.course.toUpperCase()}</div><h2>{reviewingCourse.title}</h2><p>Révision indépendante de tes projets · {reviewingCourse.status}</p></div></div>
-            <CourseDocumentPreview course={reviewingCourse} />
-            <CourseExtractionStatus course={reviewingCourse} busy={extractingCourseIds.includes(reviewingCourse.id)} onExtract={onExtract} />
-            <div className="course-review-actions"><button className="secondary-button" type="button" onClick={() => onToast("La synthèse sera disponible après connexion de l’API documentaire")}>Générer une synthèse</button><button className="primary-button" type="button" onClick={() => onToast("Le quiz sera disponible après connexion de l’API pédagogique")}>Lancer un quiz</button></div>
+            <CourseStudyPanel result={study} busy={studyBusy} error={studyError} ready={reviewingCourse.extractionStatus === "extracted"} onGenerate={(mode) => { void onStudy(reviewingCourse.id, mode); }} />
+            <Suspense fallback={<p className="course-document-preview-message" role="status">Chargement du lecteur PDF…</p>}>
+              <CourseDocumentPreview file={reviewingCourse} />
+            </Suspense>
+            <CourseExtractionStatus course={reviewingCourse} busy={extractingCourseIds.includes(reviewingCourse.id)} indexing={indexingCourseIds.includes(reviewingCourse.id)} onExtract={onExtract} onIndex={onIndex} />
+            <CourseExtractedText course={reviewingCourse} />
           </section>
         ) : (
           <>
@@ -788,11 +1172,40 @@ function GeneralCoursesView({
               <label className="course-filter"><span>Matière</span><select value={subjectFilter} onChange={(event) => onSubjectFilter(event.target.value)}><option value="all">Toutes les matières</option>{subjectOptions.map((subject) => <option key={subject} value={subject}>{subject}</option>)}</select></label>
               <label className="course-filter"><span>Année d’étude</span><select value={yearFilter} onChange={(event) => onYearFilter(event.target.value)}><option value="all">Toutes les années</option>{studyYearOptions.map((year) => <option key={year} value={year}>{year}</option>)}</select></label>
             </div>
-            <div className="course-library-list">{loading ? <div className="empty-documents" role="status"><b>Chargement de ta bibliothèque…</b></div> : error ? <div className="empty-documents" role="alert"><b>Les cours sont indisponibles.</b><button className="text-button" type="button" onClick={onRetry}>Réessayer <ArrowRight size={15} /></button></div> : courses.length ? courses.map((course) => <article className="course-library-row" key={course.id}><span className="document-icon document-plan"><BookOpen size={18} /></span><span className="course-library-info"><b>{course.title}</b><small>{course.subject} · {course.studyYear} · {course.meta}</small></span><label className="course-row-field course-row-subject"><span className="visually-hidden">Matière</span><input list="course-subject-suggestions" aria-label={`Matière de ${course.title}`} defaultValue={course.subject} onBlur={(event) => { const subject = event.currentTarget.value.trim(); if (subject && subject !== course.subject) void onSaveClassification(course.id, subject, course.studyYear); }} /></label><label className="course-row-field course-row-year"><span className="visually-hidden">Année d’étude</span><select aria-label={`Année d’étude de ${course.title}`} value={course.studyYear} onChange={(event) => { void onSaveClassification(course.id, course.subject, event.target.value); }}>{studyYearOptions.map((year) => <option key={year} value={year}>{year}</option>)}</select></label><span className="file-state"><i />{course.status}</span><button className="icon-button" type="button" onClick={() => { void onDownload(course.id); }} aria-label={`Télécharger ${course.title}`} title="Télécharger"><Download size={16} /></button><button className="icon-button" type="button" onClick={() => { void onDelete(course.id); }} aria-label={`Supprimer ${course.title}`} title="Supprimer"><Trash2 size={16} /></button><button className="secondary-button" type="button" onClick={() => onReview(course.id)}>Réviser <ArrowRight size={15} /></button></article>) : search ? <div className="empty-documents"><span className="empty-icon"><Search size={21} /></span><b>Aucun cours trouvé</b><p>Essaie avec un autre terme ou efface ta recherche.</p></div> : <div className="empty-documents first-course-empty"><span className="empty-icon"><BookOpen size={21} /></span><b>Ta bibliothèque commence ici</b><p>Ajoute un support PDF, Word ou une image de cours. Il sera stocké dans ton espace privé, classable par matière et année, puis téléchargeable. L’analyse et les fiches de révision viendront dans une prochaine étape. Taille maximale : 50 Mo par fichier.</p><button className="primary-button" type="button" disabled={saving} onClick={() => courseFileInput.current?.click()}><Upload size={16} /> Ajouter mon premier cours</button></div>}</div>
+            <div className="course-library-list">
+              {loading ? <div className="empty-documents" role="status"><b>Chargement de ta bibliothèque…</b></div>
+                : error ? <div className="empty-documents" role="alert"><b>Les cours sont indisponibles.</b><button className="text-button" type="button" onClick={onRetry}>Réessayer <ArrowRight size={15} /></button></div>
+                  : courses.length ? courses.map((course) => <CourseLibraryRow key={course.id} course={course} subjectOptions={subjectOptions} onSaveClassification={onSaveClassification} onDownload={onDownload} onDelete={onDelete} onReview={onReview} />)
+                    : search ? <div className="empty-documents"><span className="empty-icon"><Search size={21} /></span><b>Aucun cours trouvé</b><p>Essaie avec un autre terme ou efface ta recherche.</p></div>
+                      : <div className="empty-documents first-course-empty"><span className="empty-icon"><BookOpen size={21} /></span><b>Ta bibliothèque commence ici</b><p>Ajoute un support PDF, Word ou une image de cours. Il sera stocké dans ton espace privé, classable par matière et année, puis téléchargeable. Après extraction, son détail te permettra de générer une synthèse ou un QCM. Taille maximale : 50 Mo par fichier.</p><button className="primary-button" type="button" disabled={saving} onClick={() => courseFileInput.current?.click()}><Upload size={16} /> Ajouter mon premier cours</button></div>}
+            </div>
           </>
         )}
       </div>
     </section>
+  );
+}
+
+function CourseLibraryRow({ course, subjectOptions, onSaveClassification, onDownload, onDelete, onReview }: {
+  course: CourseDocument;
+  subjectOptions: string[];
+  onSaveClassification: (id: string, subject: string, studyYear: string, courseName?: string) => void | Promise<void>;
+  onDownload: (id: string) => void | Promise<void>;
+  onDelete: (id: string) => void | Promise<void>;
+  onReview: (id: string) => void;
+}) {
+  return (
+    <article className="course-library-row" key={course.id}>
+      <span className="document-icon document-plan"><BookOpen size={18} /></span>
+      <span className="course-library-info"><b>{course.title}</b><small>{course.subject === "À classer" ? "Matière à choisir" : course.subject} · {course.studyYear} · {course.meta}</small></span>
+      <label className="course-row-field course-row-name"><span>Nom du cours</span><input aria-label={`Nom du cours de ${course.title}`} defaultValue={course.course} onBlur={(event) => { const courseName = event.currentTarget.value.trim(); if (courseName && courseName !== course.course) void onSaveClassification(course.id, course.subject, course.studyYear, courseName); }} /></label>
+      <label className="course-row-field course-row-subject"><span>Matière</span><select aria-label={`Matière de ${course.title}`} value={subjectOptions.includes(course.subject) ? course.subject : ""} onChange={(event) => { void onSaveClassification(course.id, event.target.value, course.studyYear, course.course); }}><option value="">Choisir une matière</option>{subjectOptions.map((subject) => <option key={subject} value={subject}>{subject}</option>)}</select></label>
+      <label className="course-row-field course-row-year"><span>Année d’étude</span><select aria-label={`Année d’étude de ${course.title}`} value={course.studyYear} onChange={(event) => { void onSaveClassification(course.id, course.subject, event.target.value, course.course); }}>{studyYearOptions.map((year) => <option key={year} value={year}>{year}</option>)}</select></label>
+      <span className="file-state"><i />{course.status}</span>
+      <button className="icon-button" type="button" onClick={() => { void onDownload(course.id); }} aria-label={`Télécharger ${course.title}`} title="Télécharger"><Download size={16} /></button>
+      <button className="icon-button" type="button" onClick={() => { void onDelete(course.id); }} aria-label={`Supprimer ${course.title}`} title="Supprimer"><Trash2 size={16} /></button>
+      <button className="secondary-button" type="button" onClick={() => onReview(course.id)}>Réviser <ArrowRight size={15} /></button>
+    </article>
   );
 }
 
@@ -825,10 +1238,15 @@ function ChatView({
   project,
   chat,
   question,
+  imageFiles,
   generalCourses,
   selectedCourseIds,
   onToggleCourse,
+  isSubmitting,
+  isLoadingThisChat,
   onQuestion,
+  onImageFiles,
+  onRemoveImage,
   onSubmit,
   onNavigate,
   showAllHistory,
@@ -837,10 +1255,15 @@ function ChatView({
   project: Project;
   chat: ChatItem[];
   question: string;
+  imageFiles: File[];
   generalCourses: CourseDocument[];
   selectedCourseIds: string[];
+  isSubmitting: boolean;
+  isLoadingThisChat: boolean;
   onToggleCourse: (courseId: string) => void;
   onQuestion: (value: string) => void;
+  onImageFiles: (files: FileList | null) => void;
+  onRemoveImage: (index: number) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onNavigate: (section: Section) => void;
   showAllHistory: boolean;
@@ -849,32 +1272,59 @@ function ChatView({
   const recentQuestions = ["Comment réduire la portée en zone C ?", "Quelle ambiance pour le séjour ?", "Faire le point sur le concept", "Quelles références pour une façade active ?"];
   const [coursePickerOpen, setCoursePickerOpen] = useState(false);
   const [courseSearch, setCourseSearch] = useState("");
+  const [citationPreview, setCitationPreview] = useState<{
+    citation: AssistantCitation;
+    course: CourseDocument | null;
+    sectionTitle: string;
+    title: string;
+    location: string | null;
+  } | null>(null);
   const selectedCourses = generalCourses.filter((course) => selectedCourseIds.includes(course.id));
   const matchingCourses = generalCourses.filter((course) =>
     `${course.title} ${course.course} ${course.subject} ${course.studyYear}`.toLowerCase().includes(courseSearch.toLowerCase()),
   );
   const visibleMatchingCourses = matchingCourses.slice(0, 40);
+  function openCitation(citation: AssistantCitation, sectionTitle: string, location: string | null) {
+    const course = generalCourses.find((item) => item.id === citation.source_id) ?? null;
+    setCitationPreview({
+      citation,
+      course,
+      sectionTitle,
+      title: citationSourceTitle(citation, generalCourses, sectionTitle),
+      location,
+    });
+  }
+  useEffect(() => {
+    if (!citationPreview) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setCitationPreview(null);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [citationPreview]);
   return (
     <div className="chat-layout">
       <section className="chat-panel" aria-label="Conversation avec ArchiProf">
-        <div className="chat-session-header"><div className="assistant-identity"><div className="assistant-avatar"><img src={assistantPortrait} alt="" /></div><div><b>ArchiProf</b><span>Assistant pédagogique · {project.name}</span></div><span className="online-status"><i /> Exemple</span></div><button className="session-menu" type="button" aria-label="Options de la conversation"><MoreHorizontal size={19} /></button></div>
+        <div className="chat-session-header"><div className="assistant-identity"><div className="assistant-avatar"><img src={assistantPortrait} alt="" /></div><div><b>ArchiProf</b><span>Assistant pédagogique · {project.name}</span></div><span className="online-status"><i /> Réponses avec sources</span></div><button className="session-menu" type="button" aria-label="Options de la conversation"><MoreHorizontal size={19} /></button></div>
         <div className="chat-messages">
           <div className="date-divider"><span>Aujourd’hui</span></div>
           {chat.map((item) => item.role === "student" ? (
-            <div className="message-row student-message" id={`message-${item.id}`} key={item.id}><div className="student-bubble">{item.text}</div><span className="message-time">{item.time}</span></div>
+            <div className="message-row student-message" id={`message-${item.id}`} key={item.id}><div className="student-bubble">{item.text}{item.imageNames?.map((name) => <span className="student-image-attachment" key={name}><Paperclip size={12} />{name}</span>)}</div><span className="message-time">{item.time}</span></div>
           ) : (
             <div className="assistant-message-block" id={`message-${item.id}`} key={item.id}>
               <div className="message-assistant-avatar"><img src={assistantPortrait} alt="" /></div>
               <div className="assistant-message-content"><div className="assistant-message-meta"><b>ArchiProf</b><time>{item.time}</time></div><p className="assistant-intro">{item.text}</p>
-                {item.id === 3 && <StructuredAnswer onNavigate={onNavigate} />}
+                {item.error && <p role="alert">{item.error}</p>}
+                {item.answer && <StructuredAnswer answer={item.answer} generalCourses={generalCourses} onCitationClick={openCitation} />}
               </div>
             </div>
           ))}
           <div className="prompt-suggestions"><span>POUR CONTINUER</span><div>{suggestedQuestions.map((suggestion) => <button key={suggestion} type="button" onClick={() => onQuestion(suggestion)}>{suggestion}<ArrowRight size={13} /></button>)}</div></div>
         </div>
         <form className="chat-composer" onSubmit={onSubmit}>
+          {imageFiles.length > 0 && <div className="chat-image-attachments" aria-label="Images jointes">{imageFiles.map((file, index) => <span key={`${file.name}-${index}`}><FileImage size={13} />{file.name}<button type="button" aria-label={`Retirer ${file.name}`} onClick={() => onRemoveImage(index)} disabled={isSubmitting}><X size={13} /></button></span>)}</div>}
           <textarea value={question} onChange={(event) => onQuestion(event.target.value)} placeholder="Pose une question sur ton projet ou tes cours…" rows={2} aria-label="Écrire une question" onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
-          <div className="composer-footer"><span><Sparkles size={14} /> Réponse simulée · données de démonstration</span><button className="send-button" type="submit" disabled={!question.trim()} aria-label="Envoyer la question"><Send size={16} /></button></div>
+          <div className="composer-footer"><span aria-live="polite"><Sparkles size={14} /> {isLoadingThisChat ? "Recherche et préparation de la réponse…" : "Les réponses citent les sources disponibles"}</span><label className="icon-button composer-attach" title="Joindre une image" aria-label="Joindre une image"><Paperclip size={16} /><input type="file" accept="image/png,image/jpeg,image/webp" multiple disabled={isSubmitting} onChange={(event) => { onImageFiles(event.target.files); event.currentTarget.value = ""; }} /></label><button className="send-button" type="submit" disabled={(!question.trim() && !imageFiles.length) || isSubmitting} aria-label="Envoyer la question"><Send size={16} /></button></div>
         </form>
         <p className="chat-disclaimer">ArchiProf accompagne ta réflexion, mais ne remplace pas les retours de ton enseignant.</p>
       </section>
@@ -884,36 +1334,134 @@ function ChatView({
         <section className="context-card sources-card"><div className="context-card-heading"><span className="context-icon context-icon-clay"><LibraryBig size={16} /></span><span>SOURCES DU PROJET</span><button type="button" aria-label="Voir les documents" onClick={() => onNavigate("documents")}><ArrowRight size={16} /></button></div><div className="source-count"><b>{project.files.length}</b><span>documents associés</span></div><div className="source-mini-list">{project.files.slice(0, 3).map((file) => <div className="source-mini" key={file.id}><span className="mini-file-icon"><ProjectIcon kind={file.icon} /></span><span><b>{file.name}</b><small>{file.state}</small></span></div>)}</div><button className="context-link" type="button" onClick={() => onNavigate("documents")}>Ouvrir la bibliothèque <ArrowRight size={14} /></button></section>
         <section className="context-card history-card"><div className="context-card-heading"><span className="context-icon context-icon-blue"><Clock3 size={16} /></span><span>HISTORIQUE RÉCENT</span></div><div className="history-list">{recentQuestions.slice(0, showAllHistory ? 4 : 3).map((item, index) => <button type="button" className="history-item" key={item} onClick={() => document.getElementById(`message-${chat[Math.min(index * 2 + 1, chat.length - 1)]?.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}><span className="history-index">0{index + 1}</span><span><b>{item}</b><small>{index === 0 ? "Aujourd’hui · 10:46" : index === 1 ? "Hier · 16:12" : "Mardi · 09:30"}</small></span><ChevronRight size={15} /></button>)}</div><button className="context-link" type="button" onClick={onShowHistory}>{showAllHistory ? "Réduire l’historique" : "Voir l’historique complet"}<ArrowRight size={14} /></button></section>
       </aside>
+      {citationPreview && <div className="citation-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setCitationPreview(null); }}>
+        <section className="citation-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="citation-preview-title">
+          <header className="citation-preview-header">
+            <div><span className="citation-preview-section">{citationPreview.sectionTitle}</span><h2 id="citation-preview-title">{citationPreview.title}</h2>{citationPreview.location && <p>{citationPreview.location}</p>}</div>
+            <button type="button" className="icon-button" aria-label="Fermer la source" onClick={() => setCitationPreview(null)}><X size={18} /></button>
+          </header>
+          {citationPreview.course
+            ? <Suspense fallback={<p role="status">Chargement du document…</p>}><CourseDocumentPreview key={`${citationPreview.course.id}-${citationPreview.citation.page_number ?? 1}`} file={citationPreview.course} initialPage={citationPreview.citation.page_number ?? 1} /></Suspense>
+            : <blockquote className="citation-preview-excerpt">{citationPreview.citation.excerpt}</blockquote>}
+        </section>
+      </div>}
     </div>
   );
 }
 
-function StructuredAnswer({ onNavigate }: { onNavigate: (section: Section) => void }) {
+function StructuredAnswer({ answer, generalCourses, onCitationClick }: {
+  answer: AssistantAnswer;
+  generalCourses: CourseDocument[];
+  onCitationClick: (citation: AssistantCitation, sectionTitle: string, location: string | null) => void;
+}) {
+  const sections = [
+    { title: "Dans tes cours", tag: "COURS", className: "course-answer", content: answer.cours },
+    { title: "Règle générale", tag: "GÉNÉRAL", className: "general-answer", content: answer.regle_generale },
+    { title: "Source réglementaire locale", tag: "LOCAL", className: "local-answer", content: answer.source_reglementaire_locale },
+  ];
+  const hasCitations = sections.some((section) => section.content.citations.length > 0);
+  const generationLabel = answer.generation_status === "generated"
+    ? hasCitations ? "Réponse générée avec sources" : "Réponse générée sans source"
+    : answer.generation_status === "no_sources"
+      ? "Aucune source pertinente"
+      : "Extraits des sources retrouvées";
   return (
     <div className="answer-structure">
-      <article className="answer-section course-answer"><div className="answer-section-title"><span className="answer-section-mark">01</span><span>Dans tes cours</span><span className="source-tag">COURS</span></div><p>Pour une portée importante, compare plusieurs systèmes porteurs en fonction de l’usage, de la trame et de la hauteur disponible.</p><button className="citation-link" type="button" onClick={() => onNavigate("documents")}><BookOpen size={14} /><span><b>Structures II</b><small>Chapitre 4 · Principes de stabilité · p. 18</small></span><ArrowRight size={14} /></button></article>
-      <article className="answer-section general-answer"><div className="answer-section-title"><span className="answer-section-mark">02</span><span>Règle générale</span><span className="source-tag general-tag">GÉNÉRAL</span></div><p>Tu peux étudier une poutre de plus grande portée, une trame intermédiaire ou un changement de matériau. Chaque piste a des conséquences sur l’espace et la mise en œuvre.</p><div className="answer-hint"><Sparkles size={14} /> Pense à comparer aussi l’impact sur les pièces voisines.</div></article>
-      <article className="answer-section local-answer"><div className="answer-section-title"><span className="answer-section-mark">03</span><span>Source locale</span><span className="source-tag local-tag">À VÉRIFIER</span></div><p>Aucune source réglementaire locale n’est configurée pour ce projet. Vérifie les règles applicables auprès de ton enseignant ou de la source officielle.</p><button className="small-text-action" type="button" onClick={() => onNavigate("documents")}>Ajouter une source au projet <ArrowRight size={13} /></button></article>
-      <div className="answer-followup"><span>Tu veux explorer ces pistes ?</span><button type="button" onClick={() => onNavigate("exercises")}>Comparer les systèmes <ArrowRight size={14} /></button></div>
+      <span className="source-tag answer-mode-label">{generationLabel}</span>
+      {sections.map((section, index) => (
+        <article className={`answer-section ${section.className}`} key={section.title}>
+          <div className="answer-section-title"><span className="answer-section-mark">0{index + 1}</span><span>{section.title}</span><span className="source-tag">{section.tag}</span></div>
+          <p>{section.content.text}</p>
+          {section.content.citations.map((citation, citationIndex) => {
+            const slideLocator = citation.locator?.toLocaleLowerCase().startsWith("diapositive")
+              ? citation.locator
+              : `Diapositive ${citation.locator ?? citation.page_number ?? ""}`;
+            const location = citation.locator_type === "slide"
+              ? slideLocator
+              : citation.page_number
+                ? `Page ${citation.page_number}`
+                : citation.locator;
+            const sourceTitle = citationSourceTitle(citation, generalCourses, section.title);
+            return (
+              <button className="citation-link citation-link-button" type="button" key={`${citation.source_id}-${citationIndex}`} aria-label={`Ouvrir la source ${sourceTitle}${location ? `, ${location}` : ""}`} onClick={() => onCitationClick(citation, section.title, location ?? null)}>
+                <BookOpen size={14} />
+                <span>
+                  <b>{sourceTitle}</b>
+                  {location && <small>{location}</small>}
+                  <small>{citation.excerpt}</small>
+                </span>
+              </button>
+            );
+          })}
+        </article>
+      ))}
+      {answer.warning_no_source && answer.warning_no_source !== answer.source_reglementaire_locale.text && <div className="answer-hint"><Sparkles size={14} /> {answer.warning_no_source}</div>}
     </div>
   );
 }
 
-function DocumentsView({ project, files, search, onSearch, onFiles, onConnectDrive }: {
+function DocumentsView({ project, files, linkedCourses, search, onSearch, onFiles, onAddSource, sourceSaving, uploadBusy, documentsError, driveImporting, onImportDrive, onReviewCourse, onAnalyzeImage }: {
   project: Project;
   files: Project["files"];
+  linkedCourses: CourseDocument[];
   search: string;
   onSearch: (value: string) => void;
-  onFiles: (files: FileList | null) => void;
-  onConnectDrive: () => void;
+  onFiles: (files: FileList | null) => Promise<void>;
+  onAddSource: (input: { title: string; text: string; sourceType: IngestSourceType; locality: string }) => Promise<void>;
+  sourceSaving: boolean;
+  uploadBusy: boolean;
+  documentsError: string;
+  driveImporting: boolean;
+  onImportDrive: () => void;
+  onReviewCourse: (courseId: string) => void;
+  onAnalyzeImage: (file: ProjectDocument) => void | Promise<void>;
 }) {
+  const [sourceFormOpen, setSourceFormOpen] = useState(false);
+  const [sourceTitle, setSourceTitle] = useState("");
+  const [sourceType, setSourceType] = useState<IngestSourceType>("general");
+  const [sourceText, setSourceText] = useState("");
+  const [sourceLocality, setSourceLocality] = useState(project.location === "À préciser" ? "" : project.location);
+  const [sourceError, setSourceError] = useState("");
+  const [previewDocument, setPreviewDocument] = useState<ProjectDocument | null>(null);
+
+  async function submitSource(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSourceError("");
+    try {
+      await onAddSource({ title: sourceTitle.trim(), text: sourceText.trim(), sourceType, locality: sourceLocality.trim() });
+      setSourceTitle("");
+      setSourceText("");
+      setSourceFormOpen(false);
+    } catch (error) {
+      setSourceError(getErrorMessage(error));
+    }
+  }
+
   return (
     <section className="feature-page">
-      <div className="feature-page-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> ESPACE DOCUMENTAIRE</div><h2>Bibliothèque du projet</h2><p>Retrouve les documents de « {project.name} » et leur état d’indexation.</p></div><label className="primary-button upload-button"><Upload size={17} /> Ajouter des fichiers<input type="file" multiple accept=".pdf,.doc,.docx,.ppt,.pptx,.epub,.png,.jpg,.jpeg,.webp" onChange={(event) => onFiles(event.target.files)} /></label></div>
-      <div className="file-notice"><span className="notice-icon"><CircleHelp size={16} /></span><span><b>Prototype front-end</b> · Les fichiers restent sur cet appareil et ne sont pas envoyés ni analysés.</span></div>
-      <div className="document-toolbar"><label className="search-box"><Search size={16} /><input value={search} onChange={(event) => onSearch(event.target.value)} placeholder="Rechercher un document" aria-label="Rechercher un document" /></label><button className="secondary-button" type="button" onClick={onConnectDrive}><HardDriveDownload size={16} /> Connecter Google Drive</button></div>
-      <div className="document-table"><div className="document-table-header"><span>DOCUMENT</span><span>ÉTAT</span><span>SOURCE</span><span /></div>{files.length ? files.map((file) => <div className="document-row" key={file.id}><div className="document-name"><span className={`document-icon document-${file.icon}`}><ProjectIcon kind={file.icon} /></span><span><b>{file.name}</b><small>{file.meta}</small></span></div><span className={`file-state ${file.state.includes("non envoyé") ? "file-state-pending" : ""}`}><i />{file.state}</span><span className="file-source">{file.id.startsWith("local-") ? "Fichier local" : "Projet"}</span><button className="icon-button" type="button" aria-label={`Options pour ${file.name}`}><MoreHorizontal size={18} /></button></div>) : <div className="empty-documents"><span className="empty-icon"><FileText size={21} /></span><b>Aucun document trouvé</b><p>Ajoute un fichier ou modifie ta recherche.</p></div>}</div>
-      <div className="document-footnote"><span><Check size={15} /> {files.length} documents dans cet espace</span><button type="button" onClick={onConnectDrive}>Synchronisation Drive <ArrowRight size={14} /></button></div>
+      <div className="feature-page-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> ESPACE DOCUMENTAIRE</div><h2>Bibliothèque du projet</h2><p>Retrouve les documents de « {project.name} » et leur état d’indexation.</p></div><div className="document-heading-actions"><button className="secondary-button" type="button" aria-expanded={sourceFormOpen} onClick={() => { setSourceFormOpen((open) => !open); setSourceError(""); }}><Plus size={16} /> Ajouter un texte source</button><label className={`primary-button upload-button${uploadBusy ? " is-disabled" : ""}`}><Upload size={17} /> {uploadBusy ? "Envoi…" : "Ajouter des fichiers"}<input type="file" multiple accept=".pdf,.doc,.docx,.ppt,.pptx,.epub,.png,.jpg,.jpeg,.webp" disabled={uploadBusy} onChange={(event) => { void onFiles(event.target.files); event.currentTarget.value = ""; }} /></label></div></div>
+      {documentsError ? <div className="file-notice" role="alert"><span className="notice-icon"><CircleHelp size={16} /></span><span><b>Configuration des documents manquante</b> · {documentsError}</span></div> : <div className="file-notice"><span className="notice-icon"><CircleHelp size={16} /></span><span><b>Documents privés du projet</b> · Les fichiers sont enregistrés dans ton espace. Les images peuvent être jointes à une question de l’assistant.</span></div>}
+      {sourceFormOpen && <form className="text-source-form" onSubmit={submitSource}>
+        <div className="text-source-form-heading"><div><span className="eyebrow">NOUVELLE SOURCE</span><h3>Ajouter un extrait à la recherche</h3></div><button className="icon-button" type="button" aria-label="Fermer le formulaire" onClick={() => setSourceFormOpen(false)}><X size={17} /></button></div>
+        <div className="text-source-fields">
+          <label>Nom de la source<input required maxLength={140} value={sourceTitle} onChange={(event) => setSourceTitle(event.target.value)} placeholder="Ex. PLU de Lyon — stationnement" /></label>
+          <label>Catégorie<select value={sourceType} onChange={(event) => { const nextType = event.target.value as IngestSourceType; setSourceType(nextType); if (nextType === "local_regulation" && !sourceLocality) setSourceLocality(project.location === "À préciser" ? "" : project.location); }}><option value="general">Règle générale</option><option value="local_regulation">Règlement local</option></select></label>
+          {sourceType === "local_regulation" && <label>Commune concernée<input required maxLength={200} value={sourceLocality} onChange={(event) => setSourceLocality(event.target.value)} placeholder="Ex. Lyon" /></label>}
+          <label className="text-source-content">Texte à indexer<textarea required maxLength={40000} rows={6} value={sourceText} onChange={(event) => setSourceText(event.target.value)} placeholder="Colle ici un extrait de cours, de règlement ou de référence…" /></label>
+        </div>
+        {sourceError && <p className="text-source-error" role="alert">{sourceError}</p>}
+        <div className="text-source-form-footer"><span>{sourceText.length.toLocaleString("fr-FR")} / 40 000 caractères</span><button className="primary-button" type="submit" disabled={sourceSaving || !sourceTitle.trim() || !sourceText.trim() || (sourceType === "local_regulation" && !sourceLocality.trim())}>{sourceSaving ? "Enregistrement…" : "Enregistrer la source"}<ArrowRight size={15} /></button></div>
+      </form>}
+      <div className="document-toolbar"><label className="search-box"><Search size={16} /><input value={search} onChange={(event) => onSearch(event.target.value)} placeholder="Rechercher un document" aria-label="Rechercher un document" /></label><button className="secondary-button" type="button" disabled={driveImporting} onClick={onImportDrive}><HardDriveDownload size={16} /> {driveImporting ? "Import Drive…" : "Importer depuis Google Drive"}</button></div>
+      <div className="document-table"><div className="document-table-header"><span>DOCUMENT</span><span>ÉTAT</span><span>SOURCE</span><span /></div>{files.length ? files.map((file) => <div className="document-row" key={file.id}><div className="document-name"><span className={`document-icon document-${file.icon}`}><ProjectIcon kind={file.icon} /></span><span><b>{file.name}</b><small>{file.meta}</small></span></div><span className="file-state"><i />{file.state}</span><span className="file-source">Projet</span><div className="document-row-actions"><button className="icon-button" type="button" title="Ouvrir le document" aria-label={`Ouvrir ${file.name}`} onClick={() => setPreviewDocument(file)}><BookOpen size={17} /></button>{file.icon === "image" && <button className="icon-button" type="button" title="Analyser avec l’IA" aria-label={`Analyser ${file.name} avec l’IA`} onClick={() => { void onAnalyzeImage(file); }}><Sparkles size={17} /></button>}</div></div>) : <div className="empty-documents"><span className="empty-icon"><FileText size={21} /></span><b>Aucun document trouvé</b><p>Ajoute un fichier ou modifie ta recherche.</p></div>}</div>
+      {linkedCourses.length > 0 && <section className="project-linked-courses"><div className="section-heading-row"><div><h3>Cours associés au projet</h3><p>Ces sources sont disponibles dans l’assistant.</p></div><span className="muted-count">{linkedCourses.length}</span></div><div className="project-linked-course-list">{linkedCourses.map((course) => <article className="project-linked-course" key={course.id}><span className="document-icon document-pdf"><BookOpen size={17} /></span><span><b>{course.title}</b><small>{course.course} · {course.status}</small></span><button className="secondary-button" type="button" onClick={() => onReviewCourse(course.id)}>Réviser <ArrowRight size={14} /></button></article>)}</div></section>}
+      <div className="document-footnote"><span><Check size={15} /> {files.length + linkedCourses.length} documents dans cet espace</span><button type="button" disabled={driveImporting} onClick={onImportDrive}>Importer depuis Drive <ArrowRight size={14} /></button></div>
+      {previewDocument && <div className="citation-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewDocument(null); }}>
+        <section className="citation-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="project-document-preview-title">
+          <header className="citation-preview-header"><div><span className="citation-preview-section">DOCUMENT DU PROJET</span><h2 id="project-document-preview-title">{previewDocument.name}</h2></div><button type="button" className="icon-button" aria-label="Fermer le document" onClick={() => setPreviewDocument(null)}><X size={18} /></button></header>
+          <Suspense fallback={<p role="status">Chargement du document…</p>}><CourseDocumentPreview file={{ ...previewDocument, title: previewDocument.name }} bucket="project-documents" /></Suspense>
+        </section>
+      </div>}
     </section>
   );
 }

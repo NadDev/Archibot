@@ -13,6 +13,9 @@
 - architecture prête à accueillir les sources externes
 - réponse structurée : cours / règle générale / source réglementaire locale
 - démarrage immédiat en local; configuration hébergeur Oracle reportée au moment utile
+- 2026-10-30 : le premier raccordement du chat consomme l'API assistant v1 sans LLM. Le frontend présente les passages du retrieval lexical, les citations et les absences de sources; cette étape ne remplace pas la génération contextualisée prévue au MVP.
+- 2026-10-30 : distinguer le nom du cours (`course`), le nom de fichier (`title`) et la matière (`subject`). Le nom est initialisé depuis le nom de fichier et reste modifiable; les matières viennent d'un catalogue partagé dans l'interface et des valeurs déjà utilisées; les années d'étude couvrent la 1re à la 6e. Pas de migration requise car les colonnes sont textuelles.
+- 2026-10-30 : déplacer le choix de matière et d'année après l'upload, dans le tableau de bibliothèque. L'upload reste sans étape de classification obligatoire; chaque fichier d'un lot peut recevoir ses propres valeurs ensuite.
 
 ## Décisions à confirmer
 - stack frontend

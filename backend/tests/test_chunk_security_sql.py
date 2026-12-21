@@ -67,3 +67,19 @@ def test_course_ocr_and_legacy_migration_allows_image_and_binary_office_formats(
     assert "application/vnd.ms-powerpoint" in sql
     assert "create policy" not in sql
     assert "security definer" not in sql
+
+
+def test_course_hybrid_search_keeps_owner_scope_and_authenticated_rpc_access() -> None:
+    sql = (Path(__file__).parents[1] / "sql" / "course_hybrid_search.sql").read_text(encoding="utf-8")
+
+    assert "extensions.vector(384)" in sql
+    assert "to_tsvector('french', text)" in sql
+    assert "using gin (search_vector)" in sql
+    assert "using hnsw (embedding extensions.vector_cosine_ops)" in sql
+    assert "from public.project_course_chunks(target_project_id) as chunks" in sql
+    assert "chunks.embedding_model = query_model" in sql
+    assert "chunks.owner_id = auth.uid()" in sql
+    assert "grant execute on function public.search_project_course_chunks" in sql
+    assert "to authenticated;" in sql
+    assert "grant execute on function public.save_course_chunk_embeddings" in sql
+    assert "from public, anon, authenticated;" in sql

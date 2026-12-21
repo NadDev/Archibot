@@ -1,6 +1,6 @@
 alter table public.user_courses
   add column if not exists extraction_status text not null default 'pending'
-    check (extraction_status in ('pending', 'extracted', 'failed', 'unsupported')),
+    check (extraction_status in ('pending', 'extracted', 'failed', 'unsupported', 'image_only')),
   add column if not exists extraction_error text,
   add column if not exists extracted_at timestamptz;
 
@@ -41,21 +41,29 @@ create or replace function public.save_course_extraction(
 ) returns void
 language plpgsql security invoker set search_path = ''
 as $$
+declare
+  course_content_type text;
 begin
   if auth.uid() is null then
     raise exception 'Authentication required' using errcode = '42501';
   end if;
-  perform 1 from public.user_courses
+  select content_type into course_content_type from public.user_courses
     where id = target_course_id and owner_id = auth.uid() for update;
   if not found then
     raise exception 'Course not found' using errcode = '42501';
   end if;
-  if result_status is null or result_status not in ('extracted', 'failed', 'unsupported')
+  if result_status is null or result_status not in ('extracted', 'failed', 'unsupported', 'image_only')
     or result_chunks is null or jsonb_typeof(result_chunks) <> 'array' then
     raise exception 'Invalid extraction result' using errcode = '22023';
   end if;
   if (result_status = 'extracted' and (jsonb_array_length(result_chunks) = 0 or result_error is not null))
-    or (result_status <> 'extracted' and (jsonb_array_length(result_chunks) <> 0 or nullif(btrim(result_error), '') is null)) then
+    or (result_status = 'image_only' and (
+      course_content_type not in ('image/png', 'image/jpeg', 'image/webp')
+      or jsonb_array_length(result_chunks) <> 0 or result_error is not null
+    ))
+    or (result_status not in ('extracted', 'image_only') and (
+      jsonb_array_length(result_chunks) <> 0 or nullif(btrim(result_error), '') is null
+    )) then
     raise exception 'Inconsistent extraction result' using errcode = '22023';
   end if;
 

@@ -44,7 +44,11 @@ Un cours général n’a pas de projet propriétaire. Son utilisation dans un pr
 
 - Ajouter un accès **Cours généraux** à la navigation globale, distinct de la liste des projets.
 - Permettre de classer les cours par matière et année d’étude, puis de filtrer la bibliothèque par ces deux critères.
-- Demander matière et année lors de l’ajout ; autoriser une matière libre et une année « Non précisée ».
+- Séparer le **nom du cours** du **nom du fichier** et de la **matière**. Préremplir le nom du cours depuis le nom de fichier sans extension et permettre de le modifier.
+- Choisir la matière dans un catalogue stable de matières d’architecture, complété par les matières déjà utilisées par l’étudiant. Ne pas créer une catégorie par document ; utiliser « Autre » si aucune matière ne correspond.
+- Garder l’upload minimal : ne pas demander matière ou année avant l’ajout. Enregistrer provisoirement « À classer » / « Non précisée », puis permettre le classement de chaque document dans la bibliothèque.
+- Pour les documents historiques dont le nom de cours vaut « À classer » ou répète la matière, suggérer le nom de fichier et demander une matière via le même sélecteur, sans réécrire les données avant une modification explicite.
+- Proposer les années de la 1re à la 6e, ainsi que « Transversale » et « Non précisée ».
 - Prévoir les états vide, chargement, erreur d’ingestion et aucun résultat pertinent.
 - Dans le chat projet, rendre le contrôle de sélection des cours visible, son état compréhensible et les cours sélectionnés faciles à retirer.
 - Conserver un libellé de provenance distinct dans les résultats, citations et documents.
@@ -68,6 +72,11 @@ Le détail des payloads proposés, de la provenance des citations et des erreurs
 ## Critères d’acceptation
 
 - Un cours peut être ajouté, listé et révisé sans projet.
+- Le nom du cours, le nom du fichier et la matière sont présentés et modifiables comme des données distinctes.
+- Les matières sont sélectionnées dans un catalogue réutilisable ; une matière inconnue ne crée pas silencieusement une nouvelle catégorie.
+- L’ajout de plusieurs fichiers reste possible sans leur imposer une matière ou une année commune ; chaque document peut être classé séparément après l’upload.
+- Un cours historique dont le nom vaut « À classer » ou répète sa matière conserve son fichier, reçoit un nom suggéré lisible et peut être reclassé sans nouvel upload.
+- La bibliothèque et le profil proposent les années d’architecture jusqu’à la 6e année.
 - Un cours général n’apparaît pas dans un projet tant que l’étudiant ne l’a pas sélectionné.
 - Une réponse de projet peut citer à la fois un document projet et un cours général sélectionné, avec leur provenance clairement séparée.
 - Un cours appartenant à un autre étudiant, un autre projet ou absent de la sélection ne peut pas être récupéré, même si son identifiant est fourni dans la requête.
@@ -75,6 +84,9 @@ Le détail des payloads proposés, de la provenance des citations et des erreurs
 
 ## Vérifications à prévoir
 
+- Upload avec nom de fichier composé : le nom de cours est prérempli sans extension et la matière reste indépendante.
+- Reclassification d’un ancien document « À classer » ou dont course/subject sont identiques, sans nouvel upload ; nom et matière conservés après rechargement.
+- Sélection et filtrage de chacune des années 1 à 6.
 - Révision avec un cours général sans projet actif.
 - Question projet sans cours général sélectionné : seuls les documents du projet sont recherchés.
 - Question projet avec un cours général sélectionné : les deux provenances sont rendues distinctement.

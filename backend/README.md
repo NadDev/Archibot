@@ -34,6 +34,12 @@ Les endpoints de retrieval, ingestion et assistant exigent un bearer token emis 
 - ARCHIBOT_CHUNKS_TABLE (optionnel, defaut: chunks)
 - ARCHIBOT_CORS_ORIGINS (origines frontend autorisees, separees par des virgules)
 
+La génération de réponses est désactivée par défaut. Pour activer un endpoint compatible Chat Completions, configurer `ARCHIBOT_LLM_PROVIDER=openai-compatible`, `ARCHIBOT_LLM_BASE_URL` (base de l'API, sans `/chat/completions`), `ARCHIBOT_LLM_MODEL` et `ARCHIBOT_LLM_API_KEY` dans l'environnement du backend. Le délai par requête est réglable avec `ARCHIBOT_LLM_TIMEOUT_SECONDS` (1 à 60 secondes, défaut 20). La clé ne doit jamais être exposée au frontend. Pour permettre l’analyse d’images, régler `ARCHIBOT_LLM_VISION_ENABLED=true` uniquement si le modèle configuré accepte les messages multimodaux `image_url` et les réponses JSON Schema.
+
+Les documents de projet utilisent un bucket privé distinct. Exécuter `backend/sql/project_documents.sql` dans le SQL Editor Supabase pour créer la table, le bucket et les politiques RLS avant d’activer l’upload.
+
+Quand la génération est active, la question, le contexte du projet et les extraits retrouvés sont transmis au fournisseur configuré. Celui-ci doit accepter le format de réponse JSON Schema utilisé par l'API. ArchiBot ne conserve que les références correspondant aux chunks récupérés du bon type de source; page et diapositive viennent des métadonnées backend. Même sans source pertinente, le modèle peut générer des conseils généraux; les sections cours et réglementation indiquent alors explicitement qu'elles ne sont pas étayées. Sans configuration fournisseur, l'endpoint renvoie les résultats de recherche sans modèle génératif.
+
  Sans cette configuration, `/health` et `/v1/demo-response` restent disponibles, mais les endpoints proteges repondent 503. Un bearer absent ou invalide est refuse.
 
 Pour le frontend local, autoriser `http://localhost:5173` et `http://127.0.0.1:5173`. En production, remplacer ces valeurs par les origines HTTPS exactes du frontend ; ne pas utiliser `*`.
@@ -82,23 +88,25 @@ create table if not exists chunks (
  - POST /v1/ingestion/chunks (Bearer Supabase Auth requis; chunks prives uniquement)
  - POST /v1/assistant/answer (Bearer Supabase Auth requis)
  - POST /v1/courses/{course_id}/extract (Bearer Supabase Auth requis; cours privé existant)
+ - POST /v1/courses/{course_id}/embeddings/backfill?offset=0 (Bearer Supabase Auth requis; indexation par lots)
 
 ## Extraction documentaire
 - `app/extraction/` contient les parseurs PDF, DOC/DOCX, PPT/PPTX, EPUB et images. PDF : texte natif avec fallback OCR par page ; DOC/PPT binaires : conversion LibreOffice puis parseur moderne ; images : OCR avec localisateur `image`.
 - `DocumentChunk` conserve `page_number` pour le PDF et utilise `locator_type`, `locator`, `source_order` pour tous les formats. Les documents reformatables n'ont pas de numéro de page fictif.
 - Les limites par défaut sont de 1 200 caractères par chunk avec 160 caractères de recouvrement ; elles sont configurables par appel.
-- Les fichiers invalides, vides, protégés ou sans texte extractible sont rejetés avec une erreur explicite. DOCX/PPTX/EPUB sont prévalidés (nombre d'entrées, taille totale décompressée, ratio de compression, chemins et entrées chiffrées). Les images sont limitées à 20 mégapixels ; l'OCR PDF est limité à 30 pages scannées et 12 mégapixels rendus par page.
-- RapidOCR/ONNX Runtime et PyMuPDF exécutent l'OCR localement. La reconnaissance peut normaliser ou omettre des accents ; aucune confiance OCR n'est encore persistée. Les images intégrées aux diaporamas, notes de présentation et rapports détaillés par page restent hors périmètre.
-- DOC/PPT binaires nécessitent Docker en mode conteneurs Linux, une image dédiée `ARCHIBOT_LEGACY_OFFICE_IMAGE` et `ARCHIBOT_ENABLE_LEGACY_OFFICE_CONVERSION=true`. Aucun appel direct à LibreOffice sur l'hôte n'est conservé. Le conteneur est non privilégié, sans réseau, sans secrets transmis, avec racine et entrée en lecture seule, 1 CPU, 512 Mio sans swap et 64 processus maximum. Sa sortie est lue pendant son exécution (50 Mio maximum), les temporaires sont en mémoire et il est supprimé après succès/échec/timeout. Une seule conversion par processus API est admise ; une autre demande reçoit une erreur récupérable. L'environnement Windows actuel n'a pas Docker : commande et flux sont testés, mais l'image et les conversions réelles restent à valider.
+- Les fichiers invalides, vides ou protégés sont rejetés avec une erreur explicite. Une image valide sans texte lisible est conservée comme `image_only`, sans chunk artificiel. DOCX/PPTX/EPUB sont prévalidés (nombre d'entrées, taille totale décompressée, ratio de compression, chemins et entrées chiffrées). Les images sont limitées à 20 mégapixels ; l'OCR PDF est limité à 30 pages scannées et 12 mégapixels rendus par page.
+- RapidOCR/ONNX Runtime et PyMuPDF exécutent l'OCR localement. Le rapport d'extraction persiste la durée, le nombre de sources, le nombre de pages OCR, la confiance moyenne et les résultats par page/source. La reconnaissance peut normaliser ou omettre des accents ; les images intégrées aux diaporamas et les notes de présentation restent hors périmètre.
+- DOC/PPT binaires nécessitent LibreOffice accessible via `LIBREOFFICE_BINARY` (ou `soffice`/`libreoffice` dans le PATH) et `ARCHIBOT_ENABLE_LEGACY_OFFICE_CONVERSION=true`. La conversion est désactivée par défaut, utilise le mode headless, un profil temporaire, un timeout de 60 secondes et une limite de 50 Mio. L'environnement de développement actuel n'a pas LibreOffice ; les tests vérifient le protocole avec un convertisseur simulé, pas la conversion réelle.
 - `app/upload/courses.py` expose l'extraction d'un cours déjà envoyé dans le bucket privé `user-courses`. Le propriétaire est vérifié et le JWT utilisateur est transmis à Storage et PostgREST.
-- Appliquer `sql/course_extraction.sql` après `sql/projects.sql`, `sql/user_courses.sql` et `sql/project_courses.sql`, puis `sql/course_document_locations.sql`. Cette dernière migration préserve les pages PDF existantes, rend la page facultative pour les autres formats, ajoute les localisateurs/formats et élargit l'allowlist MIME privée.
+- Appliquer `sql/course_extraction.sql` après `sql/projects.sql`, `sql/user_courses.sql` et `sql/project_courses.sql`, puis `sql/course_document_locations.sql`, `sql/course_document_ocr_legacy.sql`, `sql/course_extraction_report.sql`, `sql/course_image_only.sql` et `sql/course_hybrid_search.sql`. La dernière migration ajoute pgvector, les index vectoriel/FTS, la sauvegarde protégée par propriétaire et la RPC de recherche hybride; elle doit être appliquée avant toute activation du flag.
 - L'enregistrement des chunks et du statut est transactionnel. Une relance remplace les chunks sans doublons ; une insertion invalide annule la transaction. Un résultat d'échec supprime les anciens chunks et conserve une raison explicite, sans supprimer le fichier.
 - Le retrieval inclut les cours sélectionnés dans `project_course_links`, sans copier leurs chunks par projet. `app/extraction/store.py` charge toutes les pages de résultats sous RLS et expose le format/localisateur.
-- L'upload frontend déclenche automatiquement l'extraction. Les statuts persistés sont `pending`, `extracted`, `failed`, `unsupported`. « Réessayer » n'apparaît que pour un format extractible en attente, en échec ou marqué non pris en charge avant le déploiement du parseur.
+- L'upload frontend déclenche automatiquement l'extraction. Les statuts persistés sont `pending`, `extracted`, `failed`, `unsupported` et `image_only`. Le texte OCR s'affiche dans le détail du cours; une image seule reste disponible dans son aperçu privé, sans chunk. « Réessayer » n'apparaît que pour un format extractible en attente, en échec ou marqué non pris en charge avant le déploiement du parseur.
 - L'extraction est synchrone et limitée à 50 Mio par fichier. Le frontend interrompt son attente après 120 secondes, sans annuler un traitement déjà commencé sur le serveur. La reprise reste possible ; une file de traitement et des limites CPU/mémoire sont à prévoir avant une ouverture publique.
 - `app/embeddings.py` fournit un adaptateur local FastEmbed, configuré par `FASTEMBED_MODEL`. Le modèle initial est multilingue et produit des vecteurs de 384 dimensions ; il est téléchargé au premier lancement puis exécuté localement, sans clé ni facturation par requête.
 - Le fournisseur du LLM de génération reste à choisir et est indépendant du provider d'embeddings.
-- Les embeddings ne sont pas encore persistés ni utilisés pour le retrieval. Ne pas activer la lecture anonyme Supabase pour des documents étudiants.
+- `ARCHIBOT_HYBRID_SEARCH_ENABLED=false` conserve le retrieval lexical. Après application de `course_hybrid_search.sql`, les cours extraits peuvent être indexés depuis leur détail (endpoint de backfill borné à 1 024 chunks par appel, reprise par offset). N'activer le retrieval hybride qu'après backfill, validation SQL et benchmark sur des requêtes représentatives. Le modèle configuré doit rester identique entre indexation et recherche; un changement de modèle nécessite un nouveau backfill.
+- Les embeddings sont calculés localement avec FastEmbed; leur présence ne change pas le fournisseur du LLM. Ne pas activer la lecture anonyme Supabase pour des documents étudiants.
 
 ## Organisation par fonctionnalité
 - `app/extraction/` : parseurs, découpage, sécurité des archives et récupération des extractions.
@@ -110,34 +118,9 @@ create table if not exists chunks (
 - Depuis `backend`, lancer `.\.venv\Scripts\python.exe -m pytest -q`.
 - Les tests synthétiques couvrent OCR d'images/PDF (et un échantillon réel local), conversion DOC/PPT simulée, tableaux DOCX/PPTX, spine EPUB, localisateurs, dispatch et paquets invalides. Appliquer `sql/course_document_ocr_legacy.sql` après `course_document_locations.sql` pour étendre les formats acceptés en base et dans le bucket privé.
 - `tests/course_extraction.sql` teste les transactions, la RLS entre deux comptes, les privilèges anonymes, les liens aux projets et la suppression en cascade. L'exécuter avec `psql -v ON_ERROR_STOP=1 -f tests/course_extraction.sql` sur une base de test où les schémas Auth/Storage et les migrations sont installés ; les données de test sont annulées par `rollback`.
+- `tests/test_chunk_security_sql.py` vérifie les contrats de sécurité des migrations localement. La migration hybride doit aussi être exécutée sur une base Supabase de test avant activation; aucune application distante n'est faite par le backend.
 - Parcours navigateur validé avec un compte dédié : upload automatique, PDF multipage, erreur PDF invalide, image stockée sans extraction, reprise, rechargement, association au projet et recherche avec provenance.
 
 ## Contrats v1
 - metadata: app/schemas.py -> ChunkMetadata
 - sortie assistant: app/schemas.py -> AssistantResponse
-
-## Déploiement du convertisseur Office
-
-Depuis `backend`, sur un hôte Docker Linux (ou Docker Desktop en mode Linux) :
-
-```powershell
-docker build --pull -t archibot-office:local containers/legacy-office
-docker image inspect archibot-office:local --format '{{.Id}}'
-```
-
-Configurer `ARCHIBOT_LEGACY_OFFICE_IMAGE` avec l'identifiant `sha256:...` retourné, puis `ARCHIBOT_ENABLE_LEGACY_OFFICE_CONVERSION=true` dans l'environnement de l'API. Redémarrer l'API. L'image n'est jamais téléchargée pendant une requête ; elle doit être présente sur le daemon local. Ne pas utiliser un daemon distant : l'entrée est un montage local. `LIBREOFFICE_BINARY` n'est plus utilisé.
-
-Le contexte de build contient seulement le convertisseur, pas les secrets de l'API. Reconstruire et scanner l'image régulièrement pour bénéficier des correctifs Debian/LibreOffice, puis conserver l'identifiant immuable validé. Préférer un daemon rootless avec cgroups disponibles sur un hôte dédié. L'accès au daemon Docker reste un privilège important pour l'API ; les limites par processus ne remplacent pas une file de travail globale, et les conteneurs ne garantissent pas l'absence de faille du noyau. En cas de panne du daemon, une suppression peut échouer : surveiller et supprimer les conteneurs `archibot-office-*` abandonnés après rétablissement. Ne pas désactiver les restrictions pour faire passer un document.
-
-Pour le test réel, préparer un DOC et un PPT binaires non sensibles contenant chacun le mot `Architecture`, puis lancer depuis `backend` :
-
-```powershell
-$env:ARCHIBOT_RUN_LEGACY_INTEGRATION = "true"
-$env:ARCHIBOT_ENABLE_LEGACY_OFFICE_CONVERSION = "true"
-$env:ARCHIBOT_LEGACY_OFFICE_IMAGE = "sha256:IDENTIFIANT_IMAGE_VALIDEE"
-$env:ARCHIBOT_LEGACY_TEST_DOC = "C:\fixtures\architecture.doc"
-$env:ARCHIBOT_LEGACY_TEST_PPT = "C:\fixtures\architecture.ppt"
-.\.venv\Scripts\python.exe -m pytest -q tests/test_document_processing.py -k real_container
-```
-
-Sans cet opt-in, ces deux tests sont explicitement ignorés, pas considérés comme validés. Le reste de la suite teste les garde-fous et le flux avec des sous-processus réels sans nécessiter Docker.

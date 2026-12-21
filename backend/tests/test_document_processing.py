@@ -1,11 +1,7 @@
 from __future__ import annotations
 
 from io import BytesIO
-import os
 from pathlib import Path
-import runpy
-import subprocess
-import sys
 from types import SimpleNamespace
 from uuid import UUID
 from zipfile import ZIP_STORED, ZipFile
@@ -34,7 +30,11 @@ from app.extraction import (
 from app.auth import AuthenticatedUser
 from app.config import Settings
 from app.upload import courses as courses_module
-from app.upload.courses import CourseExtractionService, get_course_extraction_service
+from app.upload.courses import (
+    CourseExtractionService,
+    _backfill_http_error,
+    get_course_extraction_service,
+)
 from app.extraction import image as image_module
 from app.extraction import legacy_office as legacy_office_module
 from app.extraction import ocr as ocr_module
@@ -190,6 +190,21 @@ def test_extract_pdf_runs_ocr_only_for_pages_without_native_text(monkeypatch: py
     }]
 
 
+def test_extract_pdf_ocr_accepts_more_than_30_scanned_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    recognized_pages = 0
+
+    def recognize(image: np.ndarray) -> ocr_module.OCRResult:
+        nonlocal recognized_pages
+        recognized_pages += 1
+        return ocr_module.OCRResult("Texte lu sur le scan", 0.92)
+
+    monkeypatch.setattr(pdf_module, "recognize_text_with_confidence", recognize)
+    chunks = extract_pdf_chunks(_pdf_with_text(*([""] * 31)))
+
+    assert recognized_pages == 31
+    assert [chunk.page_number for chunk in chunks] == list(range(1, 32))
+
+
 def test_extract_image_chunks_uses_ocr_and_image_provenance(monkeypatch: pytest.MonkeyPatch) -> None:
     image_buffer = BytesIO()
     Image.new("RGB", (40, 30), "white").save(image_buffer, format="PNG")
@@ -210,6 +225,22 @@ def test_extract_image_chunks_uses_ocr_and_image_provenance(monkeypatch: pytest.
     assert chunks[0].locator == "Image"
     assert received_shapes == [(30, 40, 3)]
     assert report["pages"][0]["confidence"] == 0.88
+
+
+def test_extract_image_without_readable_text_returns_no_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        image_module,
+        "recognize_text_with_confidence",
+        lambda image: ocr_module.OCRResult("", None),
+    )
+    report: dict[str, object] = {}
+
+    chunks = extract_image_chunks(_png_image(), "png", report=report)
+
+    assert chunks == []
+    assert report["source_count"] == 1
+    assert report["pages"][0]["character_count"] == 0
+    assert report["pages"][0]["error"] is None
 
 
 def test_extract_docx_keeps_sections_and_tables_without_fake_pages() -> None:
@@ -337,10 +368,215 @@ def test_course_extraction_persists_pages_and_uses_owner_filter() -> None:
     assert client.filters == [("id", str(course_id)), ("owner_id", "user-a")]
     assert client.saved["result_chunks"] == [
         {"text": "first page", "page_number": 1, "chunk_index": 1,
+         "embedding": None, "embedding_model": None,
          "locator_type": "page", "locator": "Page 1", "source_order": 1, "document_format": "pdf"},
         {"text": "second page", "page_number": 2, "chunk_index": 1,
+         "embedding": None, "embedding_model": None,
          "locator_type": "page", "locator": "Page 2", "source_order": 2, "document_format": "pdf"},
     ]
+
+
+def test_course_study_sources_filter_by_owner_and_course() -> None:
+    course_id = "00000000-0000-0000-0000-000000000001"
+
+    class FakeStudyQuery:
+        def __init__(self, rows):
+            self.rows = rows
+            self.filters = []
+
+        def select(self, columns):
+            return self
+
+        def eq(self, column, value):
+            self.filters.append((column, value))
+            return self
+
+        def order(self, column):
+            return self
+
+        def execute(self):
+            rows = [row for row in self.rows if all(row.get(column) == value for column, value in self.filters)]
+            return SimpleNamespace(data=rows)
+
+    class FakeStudyClient:
+        def __init__(self):
+            self.queries = {}
+            self.tables = {
+                "user_courses": [{"id": course_id, "owner_id": "user-a", "extraction_status": "extracted"}],
+                "course_chunks": [
+                    {"course_id": course_id, "owner_id": "user-a", "text": "Owned course passage", "page_number": 1, "chunk_index": 1},
+                    {"course_id": course_id, "owner_id": "user-b", "text": "Other user's passage", "page_number": 1, "chunk_index": 1},
+                    {"course_id": "00000000-0000-0000-0000-000000000002", "owner_id": "user-a", "text": "Other course passage", "page_number": 1, "chunk_index": 1},
+                ],
+            }
+
+        def table(self, table_name):
+            query = FakeStudyQuery(self.tables[table_name])
+            self.queries[table_name] = query
+            return query
+
+    client = FakeStudyClient()
+    sources = CourseExtractionService(client, "user-a").study_sources(UUID(course_id))
+
+    assert [source.text for source in sources] == ["Owned course passage"]
+    assert client.queries["user_courses"].filters == [("id", course_id), ("owner_id", "user-a")]
+    assert client.queries["course_chunks"].filters == [("course_id", course_id), ("owner_id", "user-a")]
+
+
+def test_course_extraction_persists_fastembed_vectors_when_enabled() -> None:
+    from app.embeddings import EMBEDDING_DIMENSIONS
+
+    client = FakeCourseClient(_pdf_with_text("first page", "second page"))
+    course_id = UUID(client.rows[0]["id"])
+    received_texts: list[str] = []
+
+    class FakeEmbeddingProvider:
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            received_texts.extend(texts)
+            return [[0.25] * EMBEDDING_DIMENSIONS for _ in texts]
+
+    result = CourseExtractionService(
+        client,
+        "user-a",
+        embedding_model="test-embedding-model",
+        embeddings_enabled=True,
+        embedding_provider=FakeEmbeddingProvider(),
+    ).extract(course_id)
+
+    assert result.report["embedding_status"] == "ready"
+    assert received_texts == ["first page", "second page"]
+    assert all(len(chunk["embedding"]) == EMBEDDING_DIMENSIONS for chunk in client.saved["result_chunks"])
+    assert all(chunk["embedding_model"] == "test-embedding-model" for chunk in client.saved["result_chunks"])
+
+
+def test_embedding_backfill_is_owner_scoped_and_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    course_id = "00000000-0000-0000-0000-000000000001"
+    chunk_id = "00000000-0000-0000-0000-000000000002"
+    other_user_chunk_id = "00000000-0000-0000-0000-000000000003"
+    next_chunk_id = "00000000-0000-0000-0000-000000000004"
+    current_chunk_id = "00000000-0000-0000-0000-000000000005"
+    already_indexed_chunks = [
+        {
+            "id": f"indexed-{index:04}",
+            "course_id": course_id,
+            "owner_id": "user-a",
+            "text": "déjà indexé",
+            "embedding_model": "test-model",
+        }
+        for index in range(1023)
+    ]
+
+    class BackfillQuery:
+        def __init__(self, client, table_name):
+            self.client = client
+            self.table_name = table_name
+            self.filters = {}
+            self.bounds = (0, 127)
+
+        def select(self, columns):
+            return self
+
+        def eq(self, column, value):
+            self.filters[column] = value
+            return self
+
+        def order(self, column):
+            return self
+
+        def range(self, start, end):
+            self.bounds = (start, end)
+            return self
+
+        def execute(self):
+            rows = self.client.tables[self.table_name]
+            matches = [
+                row for row in rows
+                if all(row.get(column) == value for column, value in self.filters.items())
+            ]
+            return SimpleNamespace(data=matches[self.bounds[0]:self.bounds[1] + 1])
+
+    class BackfillClient:
+        def __init__(self):
+            self.storage = object()
+            self.tables = {
+                "user_courses": [{
+                    "id": course_id,
+                    "owner_id": "user-a",
+                    "extraction_status": "extracted",
+                }],
+                "course_chunks": already_indexed_chunks + [
+                    {"id": chunk_id, "course_id": course_id, "owner_id": "user-a", "text": "texte à indexer", "embedding_model": None},
+                    {"id": next_chunk_id, "course_id": course_id, "owner_id": "user-a", "text": "texte page suivante", "embedding_model": None},
+                    {"id": current_chunk_id, "course_id": course_id, "owner_id": "user-a", "text": "déjà indexé", "embedding_model": "test-model"},
+                    {"id": other_user_chunk_id, "course_id": course_id, "owner_id": "user-b", "text": "texte privé", "embedding_model": None},
+                ],
+            }
+            self.rpc_calls = []
+
+        def table(self, table_name):
+            return BackfillQuery(self, table_name)
+
+        def rpc(self, fn: str, params: dict[str, Any] | None = None):
+            assert params is not None
+            self.rpc_calls.append((fn, params))
+            ids = {item["chunk_id"] for item in params["result_embeddings"]}
+            for row in self.tables["course_chunks"]:
+                if row["id"] in ids and row["owner_id"] == "user-a":
+                    row["embedding_model"] = params["query_model"]
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data=len(ids)))
+
+    class FakeEmbeddingProvider:
+        def __init__(self):
+            self.inputs = []
+
+        def embed(self, texts):
+            self.inputs.extend(texts)
+            return [[0.5, 0.25] for _ in texts]
+
+    client = BackfillClient()
+    provider = FakeEmbeddingProvider()
+    service = CourseExtractionService(
+        client,
+        "user-a",
+        embedding_model="test-model",
+        embeddings_enabled=True,
+        embedding_provider=provider,
+    )
+
+    first_result = service.backfill_embeddings(UUID(course_id))
+    assert first_result.next_offset == 1024
+    second_result = service.backfill_embeddings(UUID(course_id), first_result.next_offset)
+    retry_result = service.backfill_embeddings(UUID(course_id))
+
+    assert first_result.embedded_count == 1
+    assert first_result.has_more is True
+    assert second_result.embedded_count == 1
+    assert second_result.has_more is False
+    assert retry_result.embedded_count == 0
+    assert provider.inputs == ["texte à indexer", "texte page suivante"]
+    assert [call[1]["result_embeddings"][0]["chunk_id"] for call in client.rpc_calls] == [chunk_id, next_chunk_id]
+
+    monkeypatch.setattr(
+        courses_module,
+        "get_embedding_provider",
+        lambda model: pytest.fail("The embedding model must not load for an already indexed course."),
+    )
+    already_indexed_service = CourseExtractionService(
+        client,
+        "user-a",
+        embedding_model="test-model",
+        embeddings_enabled=True,
+    )
+    assert already_indexed_service.backfill_embeddings(UUID(course_id)).embedded_count == 0
+
+
+def test_backfill_route_explains_missing_hybrid_migration() -> None:
+    error = _backfill_http_error(
+        RuntimeError("PGRST204: column embedding_model was not found in the schema cache")
+    )
+
+    assert error.status_code == 503
+    assert "course_hybrid_search.sql" in error.detail
 
 
 @pytest.mark.parametrize(
@@ -403,6 +639,8 @@ def test_course_extraction_dispatches_image_ocr_and_persists_locator(monkeypatch
         "text": "Texte de plan reconnu",
         "page_number": None,
         "chunk_index": 1,
+        "embedding": None,
+        "embedding_model": None,
         "locator_type": "image",
         "locator": "Image",
         "source_order": 1,
@@ -410,6 +648,25 @@ def test_course_extraction_dispatches_image_ocr_and_persists_locator(monkeypatch
     }]
     assert result.report["average_ocr_confidence"] == 0.9
     assert client.saved["result_report"] == result.report
+
+
+def test_course_extraction_keeps_image_without_text_as_image_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeCourseClient(_png_image(), "image/png")
+    monkeypatch.setattr(
+        image_module,
+        "recognize_text_with_confidence",
+        lambda image: ocr_module.OCRResult("", None),
+    )
+
+    result = CourseExtractionService(client, "user-a").extract(UUID(client.rows[0]["id"]))
+
+    assert result.status == "image_only"
+    assert result.error is None
+    assert result.chunk_count == 0
+    assert client.saved["result_status"] == "image_only"
+    assert client.saved["result_error"] is None
+    assert client.saved["result_chunks"] == []
+    assert client.saved["result_report"]["image_only"] is True
 
 
 @pytest.mark.parametrize(
@@ -420,7 +677,7 @@ def test_course_extraction_dispatches_image_ocr_and_persists_locator(monkeypatch
     ],
     ids=["doc", "ppt"],
 )
-def test_legacy_office_conversion_uses_restricted_container(
+def test_legacy_office_conversion_uses_headless_isolated_profile(
     monkeypatch: pytest.MonkeyPatch,
     extractor,
     converted_content: bytes,
@@ -428,40 +685,31 @@ def test_legacy_office_conversion_uses_restricted_container(
     locator_type: str,
 ) -> None:
     monkeypatch.setenv(legacy_office_module.LEGACY_CONVERSION_OPT_IN, "true")
-    monkeypatch.setenv("ARCHIBOT_LEGACY_OFFICE_IMAGE", "archibot-office:test")
-    monkeypatch.setattr(legacy_office_module.shutil, "which", lambda _: "docker")
+    monkeypatch.setenv("LIBREOFFICE_BINARY", "fake-libreoffice")
     calls: list[dict[str, Any]] = []
 
     def run(command, **options):
         calls.append({"command": command, **options})
-        return SimpleNamespace(returncode=0, stdout=b"0\n")
+        output_dir = Path(command[command.index("--outdir") + 1])
+        (output_dir / f"source.{target_format}").write_bytes(converted_content)
+        return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(legacy_office_module.subprocess, "run", run)
-    monkeypatch.setattr(legacy_office_module, "_read_conversion", lambda *args: converted_content)
     chunks = extractor(_legacy_office_file())
 
     assert chunks[0].locator_type == locator_type
-    create = calls[0]["command"]
-    assert [call["command"][1] for call in calls] == ["create", "inspect", "rm"]
-    for option, value in {
-        "--network": "none", "--user": "65534:65534", "--cap-drop": "ALL",
-        "--security-opt": "no-new-privileges=true", "--memory": "512m",
-        "--memory-swap": "512m", "--cpus": "1", "--pids-limit": "64", "--pull": "never",
-    }.items():
-        assert create[create.index(option) + 1] == value
-    assert "--read-only" in create and "/opt/archibot/convert.py" in create
-    assert create[create.index("--mount") + 1].endswith("target=/input,readonly")
-    assert calls[-1]["command"][2] == "--force"
-    mounted_path = create[create.index("--mount") + 1].split("source=", 1)[1].split(",target=", 1)[0]
-    assert not Path(mounted_path).exists()
+    assert "--headless" in calls[0]["command"]
+    assert any(arg.startswith("-env:UserInstallation=file:") for arg in calls[0]["command"])
+    assert calls[0]["timeout"] == legacy_office_module.CONVERSION_TIMEOUT_SECONDS
+    assert calls[0]["capture_output"] is True
 
 
-def test_legacy_office_conversion_fails_explicitly_without_docker(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_legacy_office_conversion_fails_explicitly_without_libreoffice(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(legacy_office_module.LEGACY_CONVERSION_OPT_IN, "true")
-    monkeypatch.setenv("ARCHIBOT_LEGACY_OFFICE_IMAGE", "archibot-office:test")
+    monkeypatch.delenv("LIBREOFFICE_BINARY", raising=False)
     monkeypatch.setattr(legacy_office_module.shutil, "which", lambda _: None)
 
-    with pytest.raises(DocumentProcessingError, match="requires Docker"):
+    with pytest.raises(DocumentProcessingError, match="requires LibreOffice"):
         extract_doc_chunks(_legacy_office_file())
 
 
@@ -469,7 +717,7 @@ def test_legacy_office_conversion_is_disabled_without_explicit_opt_in(monkeypatc
     monkeypatch.delenv(legacy_office_module.LEGACY_CONVERSION_OPT_IN, raising=False)
     monkeypatch.setenv("LIBREOFFICE_BINARY", "fake-libreoffice")
 
-    with pytest.raises(DocumentProcessingError, match="disabled until an isolated converter"):
+    with pytest.raises(DocumentProcessingError, match="disabled until LibreOffice conversion is configured"):
         extract_doc_chunks(_legacy_office_file())
 
 
@@ -481,147 +729,12 @@ def test_course_extraction_reports_disabled_legacy_conversion(monkeypatch: pytes
 
     assert result.status == "failed"
     assert result.chunk_count == 0
-    assert "disabled until an isolated converter" in (result.error or "")
+    assert "disabled until LibreOffice conversion is configured" in (result.error or "")
 
 
 def test_legacy_office_mime_types_are_connected_to_converters() -> None:
     assert courses_module.EXTRACTORS["application/msword"] == ("doc", extract_doc_chunks)
     assert courses_module.EXTRACTORS["application/vnd.ms-powerpoint"] == ("ppt", extract_ppt_chunks)
-
-
-@pytest.mark.parametrize(
-    ("script", "error"),
-    [
-        ("import sys; sys.stdout.buffer.write(b'converted')", None),
-        ("import sys; sys.stdout.buffer.write(b'x' * 33)", "exceeds 50 MB"),
-        ("import sys; sys.exit(3)", "could not convert"),
-        ("import sys; sys.stdin.buffer.read()", "60-second limit"),
-    ],
-    ids=["success", "output-limit", "process-failure", "timeout"],
-)
-def test_legacy_office_stream_is_bounded_and_process_is_reaped(
-    monkeypatch: pytest.MonkeyPatch, script: str, error: str | None,
-) -> None:
-    original_popen = subprocess.Popen
-    processes = []
-
-    def launch(command, **options):
-        assert command == ["docker", "start", "--attach", "test-container"]
-        process = original_popen(
-            [sys.executable, "-c", script], stdin=subprocess.PIPE, **options,
-        )
-        processes.append(process)
-        return process
-
-    monkeypatch.setattr(legacy_office_module.subprocess, "Popen", launch)
-    monkeypatch.setattr(legacy_office_module, "MAX_LEGACY_FILE_BYTES", 32)
-    monkeypatch.setattr(legacy_office_module, "CONVERSION_TIMEOUT_SECONDS", 1)
-    if error:
-        with pytest.raises(DocumentProcessingError, match=error):
-            legacy_office_module._read_conversion("docker", "test-container")
-    else:
-        assert legacy_office_module._read_conversion("docker", "test-container") == b"converted"
-    assert len(processes) == 1
-    assert processes[0].poll() is not None
-
-
-@pytest.mark.parametrize("failure_stage", ["create", "stream", "inspect", "cleanup"])
-def test_legacy_office_container_cleanup_and_slot_release_on_failure(
-    monkeypatch: pytest.MonkeyPatch, failure_stage: str,
-) -> None:
-    monkeypatch.setenv(legacy_office_module.LEGACY_CONVERSION_OPT_IN, "true")
-    monkeypatch.setenv("ARCHIBOT_LEGACY_OFFICE_IMAGE", "archibot-office:test")
-    monkeypatch.setattr(legacy_office_module.shutil, "which", lambda _: "docker")
-    calls: list[list[str]] = []
-
-    def run(command, **options):
-        calls.append(command)
-        if command[1] == failure_stage or (command[1] == "rm" and failure_stage == "cleanup"):
-            raise subprocess.CalledProcessError(1, command)
-        return SimpleNamespace(returncode=0, stdout=b"0\n")
-
-    def stream(*args):
-        if failure_stage == "stream":
-            raise DocumentProcessingError("Simulated stream timeout")
-        return b"converted"
-
-    monkeypatch.setattr(legacy_office_module.subprocess, "run", run)
-    monkeypatch.setattr(legacy_office_module, "_read_conversion", stream)
-    with pytest.raises(DocumentProcessingError):
-        extract_doc_chunks(_legacy_office_file())
-    assert calls[-1][1:3] == ["rm", "--force"]
-    assert calls[-1][-1] == calls[0][calls[0].index("--name") + 1]
-    assert legacy_office_module._conversion_slot.acquire(blocking=False)
-    legacy_office_module._conversion_slot.release()
-
-
-def test_legacy_office_busy_converter_is_rejected_before_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(legacy_office_module.LEGACY_CONVERSION_OPT_IN, "true")
-    monkeypatch.setenv("ARCHIBOT_LEGACY_OFFICE_IMAGE", "archibot-office:test")
-    monkeypatch.setattr(legacy_office_module.shutil, "which", lambda _: "docker")
-    assert legacy_office_module._conversion_slot.acquire(blocking=False)
-    try:
-        with pytest.raises(DocumentProcessingError, match="busy"):
-            extract_doc_chunks(_legacy_office_file())
-    finally:
-        legacy_office_module._conversion_slot.release()
-
-
-@pytest.mark.parametrize("extension,target_format", [("doc", "docx"), ("ppt", "pptx")])
-def test_legacy_office_worker_streams_only_converted_bytes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, extension: str, target_format: str,
-) -> None:
-    worker = runpy.run_path(str(Path(__file__).parents[1] / "containers" / "legacy-office" / "convert.py"))
-    convert = worker["convert"]
-    output = tmp_path / f"source.{target_format}"
-    output.write_bytes(b"converted data")
-    stdout = BytesIO()
-    calls = []
-
-    def run(command, **options):
-        calls.append((command, options))
-        return SimpleNamespace(returncode=0)
-
-    def output_path(path: str) -> Path:
-        assert path == f"/work/source.{target_format}"
-        return output
-
-    monkeypatch.setitem(convert.__globals__, "Path", output_path)
-    monkeypatch.setitem(convert.__globals__, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=stdout)))
-    monkeypatch.setattr(subprocess, "run", run)
-    convert(extension)
-
-    command, options = calls[0]
-    assert command[-1] == f"/input/source.{extension}"
-    assert command[command.index("--convert-to") + 1] == target_format
-    assert "-env:UserInstallation=file:///work/profile" in command
-    assert options["timeout"] == 45
-    assert options["stdout"] == subprocess.DEVNULL
-    assert stdout.getvalue() == b"converted data"
-
-    monkeypatch.setitem(convert.__globals__, "MAX_OUTPUT_BYTES", 2)
-    with pytest.raises(ValueError, match="Invalid conversion output"):
-        convert(extension)
-
-
-@pytest.mark.skipif(
-    os.environ.get("ARCHIBOT_RUN_LEGACY_INTEGRATION") != "true",
-    reason="Requires a built Docker image and real DOC/PPT fixtures; opt in explicitly.",
-)
-@pytest.mark.parametrize(
-    "fixture_variable,extractor,locator_type",
-    [("ARCHIBOT_LEGACY_TEST_DOC", extract_doc_chunks, "section"),
-     ("ARCHIBOT_LEGACY_TEST_PPT", extract_ppt_chunks, "slide")],
-    ids=["doc", "ppt"],
-)
-def test_legacy_office_real_container(fixture_variable: str, extractor, locator_type: str) -> None:
-    fixture = os.environ.get(fixture_variable)
-    assert fixture, f"Set {fixture_variable} to a real binary fixture containing Architecture."
-    data = Path(fixture).read_bytes()
-    assert data.startswith(legacy_office_module.OLE_COMPOUND_FILE_SIGNATURE)
-    chunks = extractor(data)
-    assert "Architecture" in " ".join(chunk.text for chunk in chunks)
-    assert all(chunk.locator_type == locator_type and chunk.page_number is None for chunk in chunks)
 
 
 def test_course_extraction_rejects_foreign_storage_path() -> None:

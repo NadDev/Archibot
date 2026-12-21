@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
+from .assistant import (
+    AnswerGenerator,
+    GenerationError,
+    GeneratedAssistantAnswer,
+    GeneratedSection,
+    OpenAICompatibleAnswerGenerator,
+)
 from .auth import AuthenticatedUser, get_current_user
 from .chunk_store import InMemoryChunkStore, SupabaseChunkStore
 from .config import get_settings
-from .retrieval import retrieve_chunks
+from .embeddings import get_embedding_provider
+from .retrieval import reciprocal_rank_fusion, retrieve_chunks
 from .upload.courses import router as courses_router
 from .schemas import (
     AskRequest,
@@ -36,6 +45,7 @@ app.add_middleware(
 
 
 _memory_chunk_stores: dict[str, InMemoryChunkStore] = {}
+logger = logging.getLogger(__name__)
 
 
 def _chunk_store_for(user: AuthenticatedUser) -> InMemoryChunkStore | SupabaseChunkStore:
@@ -44,6 +54,32 @@ def _chunk_store_for(user: AuthenticatedUser) -> InMemoryChunkStore | SupabaseCh
     if user.id not in _memory_chunk_stores:
         _memory_chunk_stores[user.id] = InMemoryChunkStore([])
     return _memory_chunk_stores[user.id]
+
+
+def _retrieve_for_user(query: RetrievalQuery, user: AuthenticatedUser) -> list[RetrievedChunk]:
+    store = _chunk_store_for(user)
+    chunks = store.list_chunks(
+        project_id=query.project_id,
+        owner_id=user.id,
+        locality=query.locality,
+    )
+    lexical_items = retrieve_chunks(query=query, chunks=chunks)
+    if not settings.hybrid_search_enabled or not isinstance(store, SupabaseChunkStore):
+        return lexical_items
+
+    try:
+        query_embedding = get_embedding_provider(settings.embedding_model).embed([query.question])[0]
+        hybrid_items = store.search_hybrid_course_chunks(
+            project_id=query.project_id,
+            question=query.question,
+            query_embedding=query_embedding,
+            embedding_model=settings.embedding_model,
+            limit=max(query.top_k * 4, 20),
+        )
+    except Exception:
+        logger.exception("Hybrid course retrieval failed; falling back to lexical retrieval.")
+        return lexical_items
+    return reciprocal_rank_fusion([lexical_items, hybrid_items], top_k=query.top_k)
 
 
 @app.get("/health")
@@ -83,12 +119,7 @@ def retrieval_search(
     query: RetrievalQuery,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> RetrievalResponse:
-    chunks = _chunk_store_for(user).list_chunks(
-        project_id=query.project_id,
-        owner_id=user.id,
-        locality=query.locality,
-    )
-    items = retrieve_chunks(query=query, chunks=chunks)
+    items = _retrieve_for_user(query, user)
     return RetrievalResponse(total=len(items), items=items)
 
 
@@ -117,24 +148,99 @@ def _first_by_source(items: list[RetrievedChunk], source_type: SourceType) -> Re
     return None
 
 
+def get_answer_generator() -> AnswerGenerator | None:
+    if settings.llm_provider == "disabled":
+        return None
+    if settings.llm_provider != "openai-compatible":
+        raise HTTPException(status_code=503, detail="Fournisseur IA non pris en charge.")
+    if not settings.llm_base_url or not settings.llm_model:
+        raise HTTPException(status_code=503, detail="Configuration du fournisseur IA incomplète.")
+    return OpenAICompatibleAnswerGenerator(settings)
+
+
+def _citation_for(item: RetrievedChunk) -> Citation:
+    return Citation(
+        source_id=item.metadata.source_id,
+        excerpt=item.text,
+        score=item.score,
+        page_number=item.metadata.page_number,
+        locator_type=item.metadata.locator_type,
+        locator=item.metadata.locator,
+    )
+
+
+def _generated_section(
+    section: GeneratedSection,
+    source_type: SourceType,
+    source_refs: dict[str, RetrievedChunk],
+) -> ResponseSection:
+    citations: list[Citation] = []
+    for reference in section.citation_refs:
+        item = source_refs.get(reference)
+        if item and item.metadata.source_type == source_type:
+            citations.append(_citation_for(item))
+    if not citations and source_type is not SourceType.GENERAL:
+        text = {
+            SourceType.COURSE: "Aucun passage de cours pertinent ne permet d'etayer cette reponse.",
+            SourceType.GENERAL: "Aucune source generale pertinente ne permet d'etayer cette reponse.",
+            SourceType.LOCAL_REGULATION: "Aucune source reglementaire locale pertinente ne permet d'etayer cette reponse.",
+        }[source_type]
+        return ResponseSection(text=text, citations=[])
+    return ResponseSection(text=section.text, citations=citations)
+
+
+def _generated_response(
+    items: list[RetrievedChunk], generated: GeneratedAssistantAnswer
+) -> AssistantResponse:
+    source_refs = {f"S{index}": item for index, item in enumerate(items[:10], start=1)}
+    course = _generated_section(generated.cours, SourceType.COURSE, source_refs)
+    general = _generated_section(generated.regle_generale, SourceType.GENERAL, source_refs)
+    local = _generated_section(generated.source_reglementaire_locale, SourceType.LOCAL_REGULATION, source_refs)
+    warnings = [generated.warning_no_source] if generated.warning_no_source else []
+    if not course.citations:
+        warnings.append("Aucun passage de cours ne source cette réponse.")
+    if not local.citations:
+        local = ResponseSection(
+            text="Aucune source reglementaire locale pertinente n'a ete retrouvee.",
+            citations=[],
+        )
+        warnings.append("Aucune source reglementaire locale disponible pour cette requete.")
+    warning = " ".join(dict.fromkeys(warnings)) or None
+    return AssistantResponse(
+        schema_version="v1",
+        cours=course,
+        regle_generale=general,
+        source_reglementaire_locale=local,
+        warning_no_source=warning,
+        generation_status="generated",
+    )
+
+
 @app.post("/v1/assistant/answer", response_model=AssistantResponse)
 def assistant_answer(
     request: AskRequest,
     user: AuthenticatedUser = Depends(get_current_user),
+    answer_generator: AnswerGenerator | None = Depends(get_answer_generator),
 ) -> AssistantResponse:
-    chunks = _chunk_store_for(user).list_chunks(
-        project_id=request.project_id,
-        owner_id=user.id,
-        locality=request.locality,
-    )
-    items = retrieve_chunks(
-        query=RetrievalQuery(
+    if request.image_attachments and not settings.llm_vision_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="L’analyse d’image n’est pas activée pour le fournisseur IA configuré.",
+        )
+    if request.image_attachments and answer_generator is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Un fournisseur IA compatible avec les images est requis pour cette demande.",
+        )
+
+    items = _retrieve_for_user(
+        RetrievalQuery(
             question=request.question,
             project_id=request.project_id,
             top_k=request.top_k,
             locality=request.locality,
         ),
-        chunks=chunks,
+        user,
     )
 
     cours_item = _first_by_source(items, SourceType.COURSE)
@@ -143,12 +249,34 @@ def assistant_answer(
 
     cours_section = ResponseSection(
         text=(cours_item.text if cours_item else "Aucun passage de cours pertinent trouve."),
-        citations=(
-            [Citation(source_id=cours_item.metadata.source_id, excerpt=cours_item.text, score=cours_item.score)]
-            if cours_item
-            else []
-        ),
+        citations=([_citation_for(cours_item)] if cours_item else []),
     )
+
+    if answer_generator is not None:
+        generation_question = request.question
+        if request.project_context:
+            context = request.project_context
+            generation_question = (
+                "Contexte du projet:\n"
+                f"Nom: {context.name}\nType: {context.project_type}\n"
+                f"Lieu: {context.location or 'non précisé'}\nRésumé: {context.summary or 'non précisé'}\n\n"
+                f"Question de l'étudiant: {request.question}"
+            )
+        try:
+            if request.image_attachments:
+                generated = answer_generator.generate(
+                    generation_question,
+                    items,
+                    request.image_attachments,
+                )
+            else:
+                generated = answer_generator.generate(generation_question, items)
+        except GenerationError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="Le service de réponse IA est temporairement indisponible.",
+            ) from exc
+        return _generated_response(items, generated)
 
     general_section = ResponseSection(
         text=(
@@ -156,29 +284,13 @@ def assistant_answer(
             if general_item
             else "Aucune regle generale pertinente trouvee."
         ),
-        citations=(
-            [
-                Citation(
-                    source_id=general_item.metadata.source_id,
-                    excerpt=general_item.text,
-                    score=general_item.score,
-                )
-            ]
-            if general_item
-            else []
-        ),
+        citations=([_citation_for(general_item)] if general_item else []),
     )
 
     if local_item:
         local_section = ResponseSection(
             text=local_item.text,
-            citations=[
-                Citation(
-                    source_id=local_item.metadata.source_id,
-                    excerpt=local_item.text,
-                    score=local_item.score,
-                )
-            ],
+            citations=[_citation_for(local_item)],
         )
         warning = None
     else:
@@ -194,4 +306,5 @@ def assistant_answer(
         regle_generale=general_section,
         source_reglementaire_locale=local_section,
         warning_no_source=warning,
+        generation_status="retrieval_only" if items else "no_sources",
     )

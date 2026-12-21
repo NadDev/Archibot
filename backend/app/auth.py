@@ -4,8 +4,8 @@ from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from gotrue.errors import AuthApiError
 from supabase import create_client
+from supabase_auth.errors import AuthApiError
 
 from .config import get_settings
 

@@ -63,11 +63,11 @@ def extract_image_chunks(
             "locator": "Image",
             "confidence": ocr_result.confidence,
             "character_count": len(text),
-            "error": None if text else "No readable text detected.",
+            "error": None,
         }]
     chunks = chunk_text(text, max_chars=max_chars, overlap_chars=overlap_chars)
     if not chunks:
-        raise DocumentProcessingError("The image contains no readable text.")
+        return []
     return [
         DocumentChunk(
             page_number=None,

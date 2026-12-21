@@ -200,6 +200,7 @@ function AuthScreen({ initialMode = "sign-in", onRecoveryComplete }: AuthScreenP
                       <option value="3e année">3e année</option>
                       <option value="4e année">4e année</option>
                       <option value="5e année">5e année</option>
+                      <option value="6e année">6e année</option>
                       <option value="autre">Autre parcours</option>
                     </select>
                   </label>

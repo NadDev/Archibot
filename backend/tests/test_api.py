@@ -4,10 +4,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.auth import AuthenticatedUser, get_current_user
+from app.assistant import GeneratedCourseStudy, GeneratedStudyQuestion
 from app.chunk_store import InMemoryChunkStore
 from app.main import _memory_chunk_stores, app
-from app.schemas import ChunkMetadata, SourceType
-from app.upload.courses import CourseExtractionService, get_course_extraction_service
+from app.schemas import ChunkMetadata, RetrievedChunk, SourceType
+from app.upload.courses import CourseExtractionService, get_course_extraction_service, get_course_study_generator
 from test_document_processing import FakeCourseClient, _pdf_with_text
 
 client = TestClient(app)
@@ -110,6 +111,88 @@ def test_course_extraction_requires_authentication() -> None:
     assert response.status_code == 401
 
 
+def test_course_study_endpoint_uses_only_valid_course_citations() -> None:
+    course_id = "00000000-0000-0000-0000-000000000001"
+    source = RetrievedChunk(
+        text="La ventilation traversante améliore le confort thermique.",
+        metadata=ChunkMetadata(
+            source_type=SourceType.COURSE,
+            source_id=course_id,
+            project_id=f"course:{course_id}",
+            doc_version="extracted-v1",
+            page_number=2,
+            locator_type="page",
+            locator="Page 2",
+            ingested_at=datetime(2026, 11, 5, tzinfo=UTC),
+        ),
+        score=1.0,
+    )
+
+    class FakeStudyService:
+        def study_sources(self, requested_course_id):
+            assert str(requested_course_id) == course_id
+            return [source]
+
+    class FakeStudyGenerator:
+        def generate_course_study(self, mode, sources):
+            assert sources == [source]
+            question = GeneratedStudyQuestion(
+                question="Quel effet produit la ventilation traversante ?",
+                choices=["Rafraîchir l’espace", "Augmenter l’humidité", "Bloquer la lumière", "Réduire la portée"],
+                correct_index=0,
+                explanation="Le passage cite une amélioration du confort thermique.",
+                citation_refs=["S1", "S99"],
+            )
+            return GeneratedCourseStudy(
+                summary="La ventilation traversante améliore le confort thermique.",
+                summary_citation_refs=["S1", "S99"],
+                questions=[question] * 5 if mode == "quiz" else [],
+            )
+
+    app.dependency_overrides[get_course_extraction_service] = lambda: FakeStudyService()
+    app.dependency_overrides[get_course_study_generator] = lambda: FakeStudyGenerator()
+
+    response = client.post(f"/v1/courses/{course_id}/study", json={"mode": "quiz"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["mode"] == "quiz"
+    assert len(body["questions"]) == 5
+    assert body["summary_citations"][0]["page_number"] == 2
+    assert len(body["summary_citations"]) == 1
+    assert len(body["questions"][0]["citations"]) == 1
+
+
+def test_course_study_endpoint_rejects_incomplete_quiz() -> None:
+    course_id = "00000000-0000-0000-0000-000000000001"
+
+    class FakeStudyService:
+        def study_sources(self, requested_course_id):
+            return [RetrievedChunk(
+                text="Extrait de cours.",
+                metadata=ChunkMetadata(
+                    source_type=SourceType.COURSE,
+                    source_id=course_id,
+                    project_id=f"course:{course_id}",
+                    doc_version="extracted-v1",
+                    ingested_at=datetime(2026, 11, 5, tzinfo=UTC),
+                ),
+                score=1.0,
+            )]
+
+    class FakeStudyGenerator:
+        def generate_course_study(self, mode, sources):
+            return GeneratedCourseStudy(summary="Objectif de révision.", questions=[])
+
+    app.dependency_overrides[get_course_extraction_service] = lambda: FakeStudyService()
+    app.dependency_overrides[get_course_study_generator] = lambda: FakeStudyGenerator()
+
+    response = client.post(f"/v1/courses/{course_id}/study", json={"mode": "quiz"})
+
+    assert response.status_code == 502
+    assert "cinq questions" in response.json()["detail"]
+
+
 def test_course_extraction_endpoint_returns_persisted_result() -> None:
     storage_client = FakeCourseClient(_pdf_with_text("first page", "second page"))
     app.dependency_overrides[get_course_extraction_service] = lambda: CourseExtractionService(storage_client, "user-a")
@@ -208,6 +291,79 @@ def test_assistant_answer_structure() -> None:
     assert "cours" in body
     assert "regle_generale" in body
     assert "source_reglementaire_locale" in body
+    assert [item["source_id"] for item in body["source_reglementaire_locale"]["citations"]] == ["plu-lyon-uab"]
+
+
+def test_assistant_image_request_requires_vision_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "settings", replace(main_module.settings, llm_vision_enabled=False))
+    response = client.post(
+        "/v1/assistant/answer",
+        json={
+            "question": "Analyse ce plan",
+            "project_id": "demo-project",
+            "image_attachments": [{"content_type": "image/png", "data": "aW1hZ2U="}],
+        },
+    )
+
+    assert response.status_code == 503
+    assert "n’est pas activée" in response.json()["detail"]
+
+
+def test_assistant_image_request_forwards_attachment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    import app.main as main_module
+    from app.assistant import GeneratedAssistantAnswer, GeneratedSection
+    from app.main import get_answer_generator
+
+    monkeypatch.setattr(main_module, "settings", replace(main_module.settings, llm_vision_enabled=True))
+    captured: dict[str, object] = {}
+
+    class ImageGenerator:
+        def generate(self, question, sources, image_attachments=None):
+            captured["question"] = question
+            captured["images"] = image_attachments
+            return GeneratedAssistantAnswer(
+                cours=GeneratedSection(text="Aucun passage de cours.", citation_refs=[]),
+                regle_generale=GeneratedSection(text="Le plan contient une cour centrale.", citation_refs=[]),
+                source_reglementaire_locale=GeneratedSection(text="Aucune source locale.", citation_refs=[]),
+            )
+
+    app.dependency_overrides[get_answer_generator] = lambda: ImageGenerator()
+    response = client.post(
+        "/v1/assistant/answer",
+        json={
+            "question": "Analyse ce plan",
+            "project_id": "demo-project",
+            "image_attachments": [{"content_type": "image/png", "data": "aW1hZ2U="}],
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(captured["images"]) == 1
+    assert captured["images"][0].data == "aW1hZ2U="
+
+
+def test_assistant_answer_cites_course_matching_keywords() -> None:
+    response = client.post(
+        "/v1/assistant/answer",
+        json={
+            "question": "plan masse organise volumes retraits",
+            "project_id": "demo-project",
+            "top_k": 5,
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [item["source_id"] for item in body["cours"]["citations"]] == ["course-archi-01"]
+    assert "Le plan masse organise les volumes" in body["cours"]["citations"][0]["excerpt"]
+    assert body["regle_generale"]["citations"] == []
+    assert body["source_reglementaire_locale"]["citations"] == []
 
 
 def test_assistant_answer_warns_when_no_local_source() -> None:
@@ -237,6 +393,8 @@ def test_assistant_answer_multi_source_sections_present() -> None:
     assert body["cours"]["text"]
     assert body["regle_generale"]["text"]
     assert body["source_reglementaire_locale"]["text"]
+    assert [item["source_id"] for item in body["cours"]["citations"]] == ["course-archi-01"]
+    assert [item["source_id"] for item in body["regle_generale"]["citations"]] == ["general-knowledge-01"]
 
 
 def test_ingestion_then_retrieval_flow() -> None:
@@ -278,3 +436,314 @@ def test_ingestion_then_retrieval_flow() -> None:
     )
     assert cited_chunk["metadata"]["page_number"] == 4
     assert cited_chunk["metadata"]["chunk_index"] == 1
+
+
+def test_generated_answer_validates_source_refs_and_includes_slide_locator() -> None:
+    from app.assistant import GeneratedAssistantAnswer, GeneratedSection
+    from app.main import get_answer_generator
+
+    class FixedGenerator:
+        def generate(self, question, sources):
+            return GeneratedAssistantAnswer(
+                cours=GeneratedSection(text="Le pavillon articule ses espaces autour de l'atrium.", citation_refs=["S1", "S99"]),
+                regle_generale=GeneratedSection(text="Aucune règle générale ne peut être déduite.", citation_refs=["S1"]),
+                source_reglementaire_locale=GeneratedSection(text="Aucune source locale.", citation_refs=[]),
+            )
+
+    app.dependency_overrides[get_answer_generator] = lambda: FixedGenerator()
+    ingest_response = client.post(
+        "/v1/ingestion/chunks",
+        json={
+            "chunks": [
+                {
+                    "text": "Le pavillon unique articule ses espaces autour d'un atrium central.",
+                    "metadata": {
+                        "source_type": "course",
+                        "source_id": "course-slide-unique",
+                        "project_id": "demo-project",
+                        "doc_version": "v1",
+                        "locator_type": "slide",
+                        "locator": "12",
+                        "source_order": 12,
+                        "ingested_at": "2026-10-28T00:00:00Z",
+                    },
+                }
+            ]
+        },
+    )
+    assert ingest_response.status_code == 200
+
+    response = client.post(
+        "/v1/assistant/answer",
+        json={"question": "pavillon unique atrium central", "project_id": "demo-project"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["generation_status"] == "generated"
+    citations = body["cours"]["citations"]
+    assert len(citations) == 1
+    assert citations[0]["source_id"] == "course-slide-unique"
+    assert citations[0]["locator_type"] == "slide"
+    assert citations[0]["locator"] == "12"
+    assert body["regle_generale"]["citations"] == []
+
+
+def test_generated_answer_uses_project_context_without_course_sources() -> None:
+    from app.assistant import GeneratedAssistantAnswer, GeneratedSection
+    from app.main import get_answer_generator
+
+    captured: dict[str, object] = {}
+
+    class FakeGenerator:
+        def generate(self, question, sources):
+            captured["question"] = question
+            captured["sources"] = sources
+            return GeneratedAssistantAnswer(
+                cours=GeneratedSection(
+                    text="Aucun passage de cours ne permet de répondre.",
+                    citation_refs=[],
+                ),
+                regle_generale=GeneratedSection(
+                    text="Pour ce pavillon, privilégie des ouvertures au sud avec une protection solaire adaptée.",
+                    citation_refs=[],
+                ),
+                source_reglementaire_locale=GeneratedSection(
+                    text="Aucune règle locale ne peut être vérifiée sans source.",
+                    citation_refs=[],
+                ),
+                warning_no_source=None,
+            )
+
+    app.dependency_overrides[get_answer_generator] = lambda: FakeGenerator()
+    response = client.post(
+        "/v1/assistant/answer",
+        json={
+            "question": "qzxv plmokn",
+            "project_id": "demo-project",
+            "project_context": {
+                "name": "Pavillon des étudiants",
+                "project_type": "Équipement public",
+                "location": "Lyon",
+                "summary": "Un lieu de travail partagé au bord du Rhône.",
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["generation_status"] == "generated"
+    assert captured["sources"] == []
+    assert "Pavillon des étudiants" in captured["question"]
+    assert "Lyon" in captured["question"]
+    assert body["regle_generale"]["text"].startswith("Pour ce pavillon")
+    assert body["regle_generale"]["citations"] == []
+    assert body["cours"]["citations"] == []
+
+
+def test_openai_compatible_generator_sends_sources_and_parses_structured_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import json
+    from dataclasses import replace
+
+    from app import assistant as assistant_module
+    from app.assistant import OpenAICompatibleAnswerGenerator
+    from app.config import get_settings
+    from app.schemas import ChunkMetadata, RetrievedChunk, SourceType
+
+    answer_json = json.dumps(
+        {
+            "cours": {"text": "Le plan organise les volumes.", "citation_refs": ["S1"]},
+            "regle_generale": {"text": "Aucune règle générale étayée.", "citation_refs": []},
+            "source_reglementaire_locale": {"text": "Aucune source locale.", "citation_refs": []},
+            "warning_no_source": None,
+        }
+    )
+    response_body = json.dumps(
+        {"choices": [{"message": {"content": answer_json}}]}
+    ).encode("utf-8")
+    captured: dict[str, object] = {}
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["timeout"] = timeout
+        captured["headers"] = request.headers
+        captured["payload"] = json.loads(request.data)
+        return io.BytesIO(response_body)
+
+    monkeypatch.setattr(assistant_module, "urlopen", fake_urlopen)
+    settings = replace(
+        get_settings(),
+        llm_base_url="https://llm.example/v1",
+        llm_api_key="test-key",
+        llm_model="test-model",
+        llm_timeout_seconds=7,
+    )
+    source = RetrievedChunk(
+        text="Le plan masse organise les volumes.",
+        metadata=ChunkMetadata(
+            source_type=SourceType.COURSE,
+            source_id="course-1",
+            project_id="project-1",
+            doc_version="v1",
+            ingested_at=datetime(2026, 10, 28, tzinfo=UTC),
+            page_number=3,
+        ),
+        score=0.8,
+    )
+
+    answer = OpenAICompatibleAnswerGenerator(settings).generate("plan masse", [source])
+
+    assert captured["url"] == "https://llm.example/v1/chat/completions"
+    assert captured["timeout"] == 7
+    assert captured["headers"]["Authorization"] == "Bearer test-key"
+    assert captured["payload"]["model"] == "test-model"
+    assert captured["payload"]["max_completion_tokens"] == 1200
+    assert captured["payload"]["reasoning_effort"] == "none"
+    assert captured["payload"]["response_format"]["type"] == "json_schema"
+    assert "[S1]" in captured["payload"]["messages"][1]["content"]
+    assert answer.cours.text == "Le plan organise les volumes."
+
+
+def test_openai_compatible_generator_logs_provider_status_without_error_message(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import io
+    import json
+    import logging
+    from dataclasses import replace
+    from urllib.error import HTTPError
+
+    from app import assistant as assistant_module
+    from app.assistant import GenerationError, OpenAICompatibleAnswerGenerator
+    from app.config import get_settings
+
+    def fake_urlopen(request, timeout):
+        body = json.dumps({
+            "error": {
+                "message": "Sensitive provider detail must not be logged.",
+                "type": "authentication_error",
+                "code": "invalid_api_key",
+            },
+        }).encode("utf-8")
+        raise HTTPError(request.full_url, 401, "Unauthorized", None, io.BytesIO(body))
+
+    monkeypatch.setattr(assistant_module, "urlopen", fake_urlopen)
+    settings = replace(
+        get_settings(),
+        llm_base_url="https://llm.example/v1",
+        llm_api_key="test-key",
+        llm_model="test-model",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.assistant"):
+        with pytest.raises(GenerationError):
+            OpenAICompatibleAnswerGenerator(settings).generate("private question", [])
+
+    assert "status=401" in caplog.text
+    assert "error_type=authentication_error" in caplog.text
+    assert "error_code=invalid_api_key" in caplog.text
+    assert "Sensitive provider detail" not in caplog.text
+    assert "private question" not in caplog.text
+    assert "test-key" not in caplog.text
+
+
+def test_openai_compatible_generator_sends_image_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import json
+    from dataclasses import replace
+
+    from app import assistant as assistant_module
+    from app.assistant import OpenAICompatibleAnswerGenerator
+    from app.config import get_settings
+    from app.schemas import ImageAttachment
+
+    answer_json = json.dumps({
+        "cours": {"text": "Aucun passage de cours.", "citation_refs": []},
+        "regle_generale": {"text": "Le plan montre une cour centrale.", "citation_refs": []},
+        "source_reglementaire_locale": {"text": "Aucune source locale.", "citation_refs": []},
+        "warning_no_source": None,
+    })
+    captured: dict[str, object] = {}
+
+    def fake_urlopen(request, timeout):
+        captured["payload"] = json.loads(request.data)
+        return io.BytesIO(json.dumps({"choices": [{"message": {"content": answer_json}}]}).encode())
+
+    monkeypatch.setattr(assistant_module, "urlopen", fake_urlopen)
+    settings = replace(
+        get_settings(),
+        llm_base_url="https://llm.example/v1",
+        llm_model="vision-model",
+    )
+    image = ImageAttachment(content_type="image/png", data="aW1hZ2U=")
+
+    OpenAICompatibleAnswerGenerator(settings).generate("Analyse ce plan", [], [image])
+
+    user_content = captured["payload"]["messages"][1]["content"]
+    assert user_content[0]["type"] == "text"
+    assert user_content[1] == {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,aW1hZ2U="},
+    }
+
+
+def test_openai_compatible_generator_builds_course_quiz(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import json
+    from dataclasses import replace
+
+    from app import assistant as assistant_module
+    from app.assistant import OpenAICompatibleAnswerGenerator
+    from app.config import get_settings
+    from app.schemas import ChunkMetadata, RetrievedChunk, SourceType
+
+    quiz_json = json.dumps({
+        "summary": "Objectif : comprendre le confort thermique.",
+        "summary_citation_refs": ["S1"],
+        "questions": [{
+            "question": "Quel effet produit la ventilation traversante ?",
+            "choices": ["Rafraîchir l’espace", "Augmenter l’humidité", "Bloquer la lumière", "Réduire la portée"],
+            "correct_index": 0,
+            "explanation": "Le passage indique une amélioration du confort thermique.",
+            "citation_refs": ["S1"],
+        }],
+    })
+    response_body = json.dumps({"choices": [{"message": {"content": quiz_json}}]}).encode("utf-8")
+    captured: dict[str, object] = {}
+
+    def fake_urlopen(request, timeout):
+        captured["payload"] = json.loads(request.data)
+        return io.BytesIO(response_body)
+
+    monkeypatch.setattr(assistant_module, "urlopen", fake_urlopen)
+    settings = replace(
+        get_settings(),
+        llm_base_url="https://llm.example/v1",
+        llm_api_key="",
+        llm_model="test-model",
+    )
+    source = RetrievedChunk(
+        text="La ventilation traversante améliore le confort thermique.",
+        metadata=ChunkMetadata(
+            source_type=SourceType.COURSE,
+            source_id="course-1",
+            project_id="course:course-1",
+            doc_version="extracted-v1",
+            ingested_at=datetime(2026, 11, 5, tzinfo=UTC),
+            page_number=2,
+        ),
+        score=1.0,
+    )
+
+    result = OpenAICompatibleAnswerGenerator(settings).generate_course_study("quiz", [source])
+
+    payload = captured["payload"]
+    assert payload["response_format"]["json_schema"]["name"] == "archiprof_course_study"
+    assert payload["max_completion_tokens"] == 1800
+    assert "exactement cinq QCM" in payload["messages"][1]["content"]
+    assert result.questions[0].correct_index == 0
+    assert result.questions[0].citation_refs == ["S1"]

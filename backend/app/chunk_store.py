@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Iterable, List, Literal, cast
+from uuid import UUID
 
 from supabase import Client, create_client
 
 from .config import Settings
-from .extraction.store import project_course_chunks
-from .schemas import ChunkMetadata, ChunkVisibility, SourceType
+from .extraction.store import course_chunk_metadata, project_course_chunks
+from .schemas import ChunkMetadata, ChunkVisibility, RetrievedChunk, SourceType
 
 
 LocatorType = Literal["page", "slide", "section", "chapter", "image"]
@@ -34,6 +35,16 @@ class ChunkStore:
 
     def add_chunks(self, chunks: List[tuple[str, ChunkMetadata]], owner_id: str) -> int:
         raise NotImplementedError
+
+    def search_hybrid_course_chunks(
+        self,
+        project_id: str,
+        question: str,
+        query_embedding: list[float],
+        embedding_model: str,
+        limit: int,
+    ) -> List[RetrievedChunk]:
+        return []
 
 
 class InMemoryChunkStore(ChunkStore):
@@ -84,6 +95,38 @@ class SupabaseChunkStore(ChunkStore):
             settings.supabase_publishable_key or "",
         )
         self._client.postgrest.auth(access_token)
+
+    def search_hybrid_course_chunks(
+        self,
+        project_id: str,
+        question: str,
+        query_embedding: list[float],
+        embedding_model: str,
+        limit: int,
+    ) -> List[RetrievedChunk]:
+        try:
+            project_uuid = str(UUID(project_id))
+        except ValueError:
+            return []
+
+        response = self._client.rpc(
+            "search_project_course_chunks",
+            {
+                "target_project_id": project_uuid,
+                "query_text": question,
+                "query_embedding": query_embedding,
+                "query_model": embedding_model,
+                "match_count": limit,
+            },
+        ).execute()
+        return [
+            RetrievedChunk(
+                text=str(row["text"]),
+                metadata=course_chunk_metadata(row, project_uuid),
+                score=min(1.0, max(0.0, float(row["score"]))),
+            )
+            for row in (response.data or [])
+        ]
 
     def list_chunks(
         self,

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
+import binascii
 from datetime import datetime
 from enum import Enum
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class SourceType(str, Enum):
@@ -37,6 +39,9 @@ class Citation(BaseModel):
     source_id: str = Field(min_length=1)
     excerpt: str = Field(min_length=1)
     score: float = Field(ge=0.0, le=1.0)
+    page_number: Optional[int] = Field(default=None, ge=1)
+    locator_type: Optional[Literal["page", "slide", "section", "chapter", "image"]] = None
+    locator: Optional[str] = Field(default=None, min_length=1, max_length=500)
 
 
 class ResponseSection(BaseModel):
@@ -50,6 +55,7 @@ class AssistantResponse(BaseModel):
     regle_generale: ResponseSection
     source_reglementaire_locale: ResponseSection
     warning_no_source: Optional[str] = None
+    generation_status: Literal["generated", "retrieval_only", "no_sources"] = "retrieval_only"
 
 
 class RetrievalQuery(BaseModel):
@@ -71,11 +77,36 @@ class RetrievalResponse(BaseModel):
     items: List[RetrievedChunk] = Field(default_factory=list)
 
 
+class ProjectContext(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    project_type: str = Field(min_length=1, max_length=100)
+    location: Optional[str] = Field(default=None, max_length=200)
+    summary: str = Field(default="", max_length=1000)
+
+
+class ImageAttachment(BaseModel):
+    content_type: Literal["image/jpeg", "image/png", "image/webp"]
+    data: str = Field(min_length=1, max_length=7_000_000)
+
+    @field_validator("data")
+    @classmethod
+    def validate_image_data(cls, value: str) -> str:
+        try:
+            decoded = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Image data must be valid base64.") from exc
+        if not decoded or len(decoded) > 5 * 1024 * 1024:
+            raise ValueError("Image must be no larger than 5 MiB.")
+        return value
+
+
 class AskRequest(BaseModel):
     question: str = Field(min_length=3)
     project_id: str = Field(min_length=1)
     top_k: int = Field(default=5, ge=1, le=20)
     locality: Optional[str] = None
+    project_context: Optional[ProjectContext] = None
+    image_attachments: List[ImageAttachment] = Field(default_factory=list, max_length=3)
 
 
 class IngestChunk(BaseModel):

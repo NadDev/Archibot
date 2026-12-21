@@ -11,7 +11,6 @@ from .ocr import recognize_text_with_confidence
 
 
 MIN_NATIVE_TEXT_CHARS = 24
-MAX_OCR_PAGES = 30
 OCR_RENDER_SCALE = 2
 MAX_OCR_RENDER_PIXELS = 12_000_000
 
@@ -35,16 +34,12 @@ def extract_pdf_chunks(
         if report is not None:
             report["source_count"] = len(reader.pages)
         chunks: list[DocumentChunk] = []
-        ocr_page_count = 0
         for page_number, page in enumerate(reader.pages, start=1):
             text = page.extract_text() or ""
             if len("".join(text.split())) < MIN_NATIVE_TEXT_CHARS:
                 if ocr_document is None:
                     ocr_document = fitz.open(stream=pdf_bytes, filetype="pdf")
-                ocr_page_count += 1
                 try:
-                    if ocr_page_count > MAX_OCR_PAGES:
-                        raise DocumentProcessingError("OCR is limited to 30 scanned pages per PDF.")
                     ocr_page = ocr_document.load_page(page_number - 1)
                     if ocr_page.rect.width * ocr_page.rect.height * OCR_RENDER_SCALE**2 > MAX_OCR_RENDER_PIXELS:
                         raise DocumentProcessingError("A scanned PDF page exceeds the OCR image size limit.")
