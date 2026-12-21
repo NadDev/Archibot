@@ -9,7 +9,8 @@ from app.chunk_store import InMemoryChunkStore
 from app.main import _memory_chunk_stores, app
 from app.schemas import ChunkMetadata, RetrievedChunk, SourceType
 from app.upload.courses import CourseExtractionService, get_course_extraction_service, get_course_study_generator
-from test_document_processing import FakeCourseClient, _pdf_with_text
+from app.upload.project_documents import ProjectDocumentExtractionService, get_project_document_extraction_service
+from test_document_processing import FakeCourseClient, FakeProjectDocumentClient, _pdf_with_text
 
 client = TestClient(app)
 
@@ -109,6 +110,35 @@ def test_course_extraction_requires_authentication() -> None:
     app.dependency_overrides.clear()
     response = client.post("/v1/courses/00000000-0000-0000-0000-000000000001/extract")
     assert response.status_code == 401
+
+
+def test_project_document_extraction_requires_authentication() -> None:
+    app.dependency_overrides.clear()
+    response = client.post(
+        "/v1/projects/00000000-0000-0000-0000-000000000010/"
+        "documents/00000000-0000-0000-0000-000000000011/extract"
+    )
+    assert response.status_code == 401
+
+
+def test_project_document_extraction_endpoint_returns_saved_result() -> None:
+    storage_client = FakeProjectDocumentClient(_pdf_with_text("project document content"), owner_id="test-user")
+    app.dependency_overrides[get_project_document_extraction_service] = lambda: ProjectDocumentExtractionService(
+        storage_client,
+        "test-user",
+    )
+
+    response = client.post(
+        "/v1/projects/00000000-0000-0000-0000-000000000010/"
+        "documents/00000000-0000-0000-0000-000000000011/extract"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "extracted"
+    assert body["chunk_count"] == 1
+    assert body["document_id"] == "00000000-0000-0000-0000-000000000011"
+    assert storage_client.saved["target_project_id"] == "00000000-0000-0000-0000-000000000010"
 
 
 def test_course_study_endpoint_uses_only_valid_course_citations() -> None:
@@ -291,7 +321,63 @@ def test_assistant_answer_structure() -> None:
     assert "cours" in body
     assert "regle_generale" in body
     assert "source_reglementaire_locale" in body
+    assert "documents_projet" in body
     assert [item["source_id"] for item in body["source_reglementaire_locale"]["citations"]] == ["plu-lyon-uab"]
+
+
+def test_project_document_chunks_are_retrieved_and_cited_in_their_section() -> None:
+    from app.assistant import GeneratedAssistantAnswer, GeneratedSection
+    from app.main import get_answer_generator
+
+    document_id = "00000000-0000-0000-0000-000000000123"
+    _memory_chunk_stores["test-user"].add_chunks(
+        [
+            (
+                "The orbital skylight illuminates the west wing of the project.",
+                ChunkMetadata(
+                    source_type=SourceType.PROJECT_DOCUMENT,
+                    source_id=document_id,
+                    project_id="demo-project",
+                    doc_version="pdf-v1",
+                    page_number=2,
+                    locator_type="page",
+                    locator="Page 2",
+                    source_order=2,
+                    ingested_at=datetime(2026, 12, 21, tzinfo=UTC),
+                ),
+            )
+        ],
+        "test-user",
+    )
+
+    class ProjectDocumentGenerator:
+        def generate(self, question, sources):
+            reference = next(
+                f"S{index}"
+                for index, source in enumerate(sources, start=1)
+                if source.metadata.source_type == SourceType.PROJECT_DOCUMENT
+            )
+            return GeneratedAssistantAnswer(
+                cours=GeneratedSection(text="Aucun extrait de cours pertinent.", citation_refs=[]),
+                regle_generale=GeneratedSection(text="Aucune règle générale citée.", citation_refs=[]),
+                source_reglementaire_locale=GeneratedSection(text="Aucune règle locale citée.", citation_refs=[]),
+                documents_projet=GeneratedSection(
+                    text="Le puits de lumière éclaire l’aile ouest.",
+                    citation_refs=[reference],
+                ),
+            )
+
+    app.dependency_overrides[get_answer_generator] = lambda: ProjectDocumentGenerator()
+    response = client.post(
+        "/v1/assistant/answer",
+        json={"question": "orbital skylight west wing", "project_id": "demo-project"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["documents_projet"]["citations"][0]["source_id"] == document_id
+    assert body["documents_projet"]["citations"][0]["page_number"] == 2
+    assert body["documents_projet"]["citations"][0]["locator"] == "Page 2"
 
 
 def test_assistant_image_request_requires_vision_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -331,6 +417,7 @@ def test_assistant_image_request_forwards_attachment(monkeypatch: pytest.MonkeyP
                 cours=GeneratedSection(text="Aucun passage de cours.", citation_refs=[]),
                 regle_generale=GeneratedSection(text="Le plan contient une cour centrale.", citation_refs=[]),
                 source_reglementaire_locale=GeneratedSection(text="Aucune source locale.", citation_refs=[]),
+                documents_projet=GeneratedSection(text="Aucun document de projet pertinent.", citation_refs=[]),
             )
 
     app.dependency_overrides[get_answer_generator] = lambda: ImageGenerator()
@@ -448,6 +535,7 @@ def test_generated_answer_validates_source_refs_and_includes_slide_locator() -> 
                 cours=GeneratedSection(text="Le pavillon articule ses espaces autour de l'atrium.", citation_refs=["S1", "S99"]),
                 regle_generale=GeneratedSection(text="Aucune règle générale ne peut être déduite.", citation_refs=["S1"]),
                 source_reglementaire_locale=GeneratedSection(text="Aucune source locale.", citation_refs=[]),
+                documents_projet=GeneratedSection(text="Aucun document de projet pertinent.", citation_refs=[]),
             )
 
     app.dependency_overrides[get_answer_generator] = lambda: FixedGenerator()
@@ -512,6 +600,10 @@ def test_generated_answer_uses_project_context_without_course_sources() -> None:
                     text="Aucune règle locale ne peut être vérifiée sans source.",
                     citation_refs=[],
                 ),
+                documents_projet=GeneratedSection(
+                    text="Aucun document de projet pertinent.",
+                    citation_refs=[],
+                ),
                 warning_no_source=None,
             )
 
@@ -558,6 +650,7 @@ def test_openai_compatible_generator_sends_sources_and_parses_structured_respons
             "cours": {"text": "Le plan organise les volumes.", "citation_refs": ["S1"]},
             "regle_generale": {"text": "Aucune règle générale étayée.", "citation_refs": []},
             "source_reglementaire_locale": {"text": "Aucune source locale.", "citation_refs": []},
+            "documents_projet": {"text": "Aucun document de projet pertinent.", "citation_refs": []},
             "warning_no_source": None,
         }
     )
@@ -665,6 +758,7 @@ def test_openai_compatible_generator_sends_image_data(monkeypatch: pytest.Monkey
         "cours": {"text": "Aucun passage de cours.", "citation_refs": []},
         "regle_generale": {"text": "Le plan montre une cour centrale.", "citation_refs": []},
         "source_reglementaire_locale": {"text": "Aucune source locale.", "citation_refs": []},
+        "documents_projet": {"text": "Aucun document de projet pertinent.", "citation_refs": []},
         "warning_no_source": None,
     })
     captured: dict[str, object] = {}

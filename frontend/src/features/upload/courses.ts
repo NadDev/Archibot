@@ -1,4 +1,5 @@
 import { supabase } from "../../supabase";
+import { documentContentType, documentExtension, MAX_DOCUMENT_FILE_SIZE } from "./documentFiles";
 
 export type ExtractionStatus = "pending" | "extracted" | "failed" | "unsupported" | "image_only";
 export type ExtractionPageReport = {
@@ -83,19 +84,6 @@ export const extractableContentTypes = new Set([
   "image/jpeg",
   "image/webp",
 ]);
-const courseMimeTypes: Record<string, string> = {
-  pdf: "application/pdf",
-  doc: "application/msword",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  ppt: "application/vnd.ms-powerpoint",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  epub: "application/epub+zip",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  webp: "image/webp",
-};
-
 export function mapCourse(row: CourseRow): CourseDocument {
   const storedCourseName = row.course.trim();
   const courseName = storedCourseName && storedCourseName !== "À classer" && storedCourseName !== row.subject
@@ -119,9 +107,9 @@ export function mapCourse(row: CourseRow): CourseDocument {
 
 export async function uploadCourse(file: File, userId: string, subject: string, studyYear: string): Promise<CourseDocument> {
   if (!supabase) throw new Error("Connexion indisponible.");
-  const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
-  const contentType = courseMimeTypes[extension];
-  if (!contentType || file.size <= 0 || file.size > 50 * 1024 * 1024) {
+  const contentType = documentContentType(file.name);
+  const extension = documentExtension(file.name);
+  if (!contentType || !extension || file.size <= 0 || file.size > MAX_DOCUMENT_FILE_SIZE || file.name.length > 255) {
     throw new Error("Format non accepté ou taille hors limite (50 Mo).");
   }
   const storagePath = `${userId}/${crypto.randomUUID()}.${extension}`;

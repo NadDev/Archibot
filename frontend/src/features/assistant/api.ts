@@ -35,6 +35,7 @@ export type AssistantSection = {
 export type AssistantAnswer = {
   schema_version: string;
   cours: AssistantSection;
+  documents_projet: AssistantSection;
   regle_generale: AssistantSection;
   source_reglementaire_locale: AssistantSection;
   warning_no_source: string | null;

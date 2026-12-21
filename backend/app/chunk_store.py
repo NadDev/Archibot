@@ -7,7 +7,7 @@ from uuid import UUID
 from supabase import Client, create_client
 
 from .config import Settings
-from .extraction.store import course_chunk_metadata, project_course_chunks
+from .extraction.store import course_chunk_metadata, project_course_chunks, project_document_chunks
 from .schemas import ChunkMetadata, ChunkVisibility, RetrievedChunk, SourceType
 
 
@@ -156,6 +156,7 @@ class SupabaseChunkStore(ChunkStore):
             for row in (shared_response.data or [])
         )
         result.extend(project_course_chunks(self._client, project_id))
+        result.extend(project_document_chunks(self._client, project_id, owner_id))
         return [
             (text, metadata)
             for text, metadata in result

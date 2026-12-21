@@ -83,3 +83,17 @@ def test_course_hybrid_search_keeps_owner_scope_and_authenticated_rpc_access() -
     assert "to authenticated;" in sql
     assert "grant execute on function public.save_course_chunk_embeddings" in sql
     assert "from public, anon, authenticated;" in sql
+
+
+def test_project_document_chunks_are_private_and_bound_to_their_document() -> None:
+    sql = (Path(__file__).parents[1] / "sql" / "project_document_extraction.sql").read_text(encoding="utf-8")
+
+    assert "alter table public.project_document_chunks enable row level security;" in sql
+    assert "revoke all privileges on table public.project_document_chunks from anon, authenticated;" in sql
+    assert "grant select, insert, delete on table public.project_document_chunks to authenticated;" in sql
+    assert "foreign key (project_document_id, project_id, owner_id)" in sql
+    assert "references public.project_documents (id, project_id, owner_id)" in sql
+    assert "using (owner_id = (select auth.uid()))" in sql
+    assert "security invoker set search_path = ''" in sql
+    assert "from public, anon, authenticated;" in sql
+    assert "security definer" not in sql

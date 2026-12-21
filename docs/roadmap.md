@@ -63,6 +63,11 @@ Aucune phase suivante ne démarre avant validation du socle précédent.
 - Décision UX : la matière et l’année ne sont plus demandées avant l’upload. Les valeurs provisoires restent « À classer » / « Non précisée » et le tableau permet le classement par document, y compris pour un lot de fichiers hétérogènes.
 - Limite explicite : l'endpoint utilise un score lexical et des textes de repli déterministes. Aucun modèle génératif n'est branché; l'intégration UI ne clôt donc ni l'Epic 4.1 ni le RAG vectoriel/génératif prévu par le MVP.
 
+## Harmonisation des documents de projet (en cours)
+- Le parcours projet partage désormais les extracteurs de cours : extraction/lecture des textes et citations de projet dans une section dédiée du chat.
+- L'instance Supabase Archibot a reçu `project_document_extraction` le 2026-12-21 : métadonnées d'extraction, chunks privés, politiques RLS et sauvegarde atomique.
+- Les index de clés étrangères associés sont ajoutés par `backend/sql/project_document_fk_indexes.sql`.
+
 ## Proposition de lots multi-format
 1. Finir 3.1.3 : mesurer la confiance et la qualité OCR, gérer orientation/langues et erreurs par page ; limiter les ressources et préparer le traitement asynchrone.
 2. Déployer la conversion DOC/PPT avec LibreOffice isolé et sandboxé. Ne pas inventer de numéros de page pour un document reformatable.

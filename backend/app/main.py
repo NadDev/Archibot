@@ -19,6 +19,7 @@ from .config import get_settings
 from .embeddings import get_embedding_provider
 from .retrieval import reciprocal_rank_fusion, retrieve_chunks
 from .upload.courses import router as courses_router
+from .upload.project_documents import router as project_documents_router
 from .schemas import (
     AskRequest,
     IngestRequest,
@@ -34,6 +35,7 @@ from .schemas import (
 
 app = FastAPI(title="Archibot API", version="0.1.0")
 app.include_router(courses_router)
+app.include_router(project_documents_router)
 settings = get_settings()
 app.add_middleware(
     CORSMiddleware,
@@ -131,6 +133,11 @@ def ingestion_chunks(
     chunks = [(chunk.text, chunk.metadata) for chunk in payload.chunks]
     if any(chunk.metadata.visibility.value != "private" for chunk in payload.chunks):
         raise HTTPException(status_code=403, detail="User ingestion is limited to private chunks.")
+    if any(chunk.metadata.source_type == SourceType.PROJECT_DOCUMENT for chunk in payload.chunks):
+        raise HTTPException(
+            status_code=403,
+            detail="Project document chunks can only be created by the extraction workflow.",
+        )
     try:
         inserted = _chunk_store_for(user).add_chunks(chunks, owner_id=user.id)
     except Exception as exc:
@@ -184,6 +191,7 @@ def _generated_section(
             SourceType.COURSE: "Aucun passage de cours pertinent ne permet d'etayer cette reponse.",
             SourceType.GENERAL: "Aucune source generale pertinente ne permet d'etayer cette reponse.",
             SourceType.LOCAL_REGULATION: "Aucune source reglementaire locale pertinente ne permet d'etayer cette reponse.",
+            SourceType.PROJECT_DOCUMENT: "Aucun document de projet pertinent ne permet d'etayer cette reponse.",
         }[source_type]
         return ResponseSection(text=text, citations=[])
     return ResponseSection(text=section.text, citations=citations)
@@ -196,6 +204,7 @@ def _generated_response(
     course = _generated_section(generated.cours, SourceType.COURSE, source_refs)
     general = _generated_section(generated.regle_generale, SourceType.GENERAL, source_refs)
     local = _generated_section(generated.source_reglementaire_locale, SourceType.LOCAL_REGULATION, source_refs)
+    project_documents = _generated_section(generated.documents_projet, SourceType.PROJECT_DOCUMENT, source_refs)
     warnings = [generated.warning_no_source] if generated.warning_no_source else []
     if not course.citations:
         warnings.append("Aucun passage de cours ne source cette réponse.")
@@ -211,6 +220,7 @@ def _generated_response(
         cours=course,
         regle_generale=general,
         source_reglementaire_locale=local,
+        documents_projet=project_documents,
         warning_no_source=warning,
         generation_status="generated",
     )
@@ -246,10 +256,19 @@ def assistant_answer(
     cours_item = _first_by_source(items, SourceType.COURSE)
     general_item = _first_by_source(items, SourceType.GENERAL)
     local_item = _first_by_source(items, SourceType.LOCAL_REGULATION)
+    project_document_item = _first_by_source(items, SourceType.PROJECT_DOCUMENT)
 
     cours_section = ResponseSection(
         text=(cours_item.text if cours_item else "Aucun passage de cours pertinent trouve."),
         citations=([_citation_for(cours_item)] if cours_item else []),
+    )
+    project_documents_section = ResponseSection(
+        text=(
+            project_document_item.text
+            if project_document_item
+            else "Aucun document de projet pertinent n'a été retrouvé."
+        ),
+        citations=([_citation_for(project_document_item)] if project_document_item else []),
     )
 
     if answer_generator is not None:
@@ -305,6 +324,7 @@ def assistant_answer(
         cours=cours_section,
         regle_generale=general_section,
         source_reglementaire_locale=local_section,
+        documents_projet=project_documents_section,
         warning_no_source=warning,
         generation_status="retrieval_only" if items else "no_sources",
     )

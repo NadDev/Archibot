@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 
 class SourceType(str, Enum):
     COURSE = "course"
+    PROJECT_DOCUMENT = "project_document"
     GENERAL = "general"
     LOCAL_REGULATION = "local_regulation"
 
@@ -54,6 +55,9 @@ class AssistantResponse(BaseModel):
     cours: ResponseSection
     regle_generale: ResponseSection
     source_reglementaire_locale: ResponseSection
+    documents_projet: ResponseSection = Field(
+        default_factory=lambda: ResponseSection(text="Aucun document de projet pertinent n'a été retrouvé.")
+    )
     warning_no_source: Optional[str] = None
     generation_status: Literal["generated", "retrieval_only", "no_sources"] = "retrieval_only"
 

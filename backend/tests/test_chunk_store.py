@@ -102,6 +102,7 @@ class FakeSupabaseClient:
             "chunks": FakeQuery([]),
             "architecture_knowledge_chunks": FakeQuery([]),
             "project_course_chunks": FakeQuery([]),
+            "project_document_chunks": FakeQuery([]),
             "search_project_course_chunks": FakeQuery([]),
         }
         self.rpc_calls = []
@@ -258,6 +259,42 @@ def test_supabase_store_reads_structural_course_locations(monkeypatch: pytest.Mo
 
     assert image_chunks[0][1].locator_type == "image"
     assert image_chunks[0][1].doc_version == "png-v1"
+
+
+def test_supabase_store_reads_project_document_chunks_with_private_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_client = FakeSupabaseClient()
+    project_id = "00000000-0000-0000-0000-000000000001"
+    fake_client.queries["project_document_chunks"].rows = [{
+        "text": "Le document décrit l’atrium du projet.",
+        "project_document_id": "00000000-0000-0000-0000-000000000002",
+        "document_format": "pdf",
+        "page_number": 3,
+        "chunk_index": 1,
+        "locator_type": "page",
+        "locator": "Page 3",
+        "source_order": 3,
+        "ingested_at": "2026-10-28T00:00:00+00:00",
+    }]
+    monkeypatch.setattr(chunk_store_module, "create_client", lambda url, key: fake_client)
+    settings = Settings("https://example.supabase.co", "test-key", "chunks", "test-model")
+
+    chunks = SupabaseChunkStore(settings, "user-jwt").list_chunks(project_id, "user-a")
+
+    assert len(chunks) == 1
+    text, metadata = chunks[0]
+    assert text == "Le document décrit l’atrium du projet."
+    assert metadata.source_type == SourceType.PROJECT_DOCUMENT
+    assert metadata.source_id == "00000000-0000-0000-0000-000000000002"
+    assert metadata.visibility == ChunkVisibility.PRIVATE
+    assert metadata.project_id == project_id
+    assert metadata.page_number == 3
+    assert metadata.locator == "Page 3"
+    assert fake_client.queries["project_document_chunks"].filters == [
+        ("project_id", project_id),
+        ("owner_id", "user-a"),
+    ]
 
 
 def test_supabase_store_calls_project_scoped_hybrid_search(monkeypatch: pytest.MonkeyPatch) -> None:

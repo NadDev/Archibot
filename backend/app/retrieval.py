@@ -28,14 +28,16 @@ def _source_priority(source_type: SourceType, locality: str | None) -> int:
     if locality:
         order = {
             SourceType.LOCAL_REGULATION: 3,
-            SourceType.COURSE: 2,
-            SourceType.GENERAL: 1,
+            SourceType.PROJECT_DOCUMENT: 2,
+            SourceType.COURSE: 1,
+            SourceType.GENERAL: 0,
         }
         return order[source_type]
     order = {
-        SourceType.COURSE: 3,
-        SourceType.GENERAL: 2,
-        SourceType.LOCAL_REGULATION: 1,
+        SourceType.PROJECT_DOCUMENT: 3,
+        SourceType.COURSE: 2,
+        SourceType.GENERAL: 1,
+        SourceType.LOCAL_REGULATION: 0,
     }
     return order[source_type]
 

@@ -30,6 +30,7 @@ from app.extraction import (
 from app.auth import AuthenticatedUser
 from app.config import Settings
 from app.upload import courses as courses_module
+from app.upload import project_documents as project_documents_module
 from app.upload.courses import (
     CourseExtractionService,
     _backfill_http_error,
@@ -354,6 +355,64 @@ class FakeCourseClient:
         return self
 
 
+class FakeProjectDocumentClient:
+    def __init__(
+        self,
+        content: bytes,
+        *,
+        owner_id: str = "user-a",
+        storage_path: str | None = None,
+        rows: list[dict[str, Any]] | None = None,
+    ) -> None:
+        project_id = "00000000-0000-0000-0000-000000000010"
+        document_id = "00000000-0000-0000-0000-000000000011"
+        self.content = content
+        self.rows = rows if rows is not None else [{
+            "id": document_id,
+            "project_id": project_id,
+            "owner_id": owner_id,
+            "storage_path": storage_path or f"{owner_id}/{project_id}/document.pdf",
+            "content_type": "application/pdf",
+            "file_size": len(content),
+        }]
+        self.filters: list[tuple[str, str]] = []
+        self.saved: dict[str, Any] = {}
+        self.downloads: list[str] = []
+        self.storage = self
+
+    def table(self, table_name):
+        assert table_name == "project_documents"
+        return self
+
+    def select(self, columns):
+        return self
+
+    def eq(self, column, value):
+        self.filters.append((column, value))
+        return self
+
+    def execute(self):
+        rows = [
+            row for row in self.rows
+            if all(row.get(column) == value for column, value in self.filters)
+        ]
+        return SimpleNamespace(data=rows)
+
+    def from_(self, bucket):
+        assert bucket == "project-documents"
+        return self
+
+    def download(self, path):
+        self.downloads.append(path)
+        return self.content
+
+    def rpc(self, fn, params=None):
+        assert fn == "save_project_document_extraction"
+        assert params is not None
+        self.saved = params
+        return self
+
+
 def test_course_extraction_persists_pages_and_uses_owner_filter() -> None:
     client = FakeCourseClient(_pdf_with_text("first page", "second page"))
     course_id = UUID(client.rows[0]["id"])
@@ -374,6 +433,76 @@ def test_course_extraction_persists_pages_and_uses_owner_filter() -> None:
          "embedding": None, "embedding_model": None,
          "locator_type": "page", "locator": "Page 2", "source_order": 2, "document_format": "pdf"},
     ]
+
+
+def test_project_document_extraction_persists_chunks_and_owner_scope() -> None:
+    from app.upload.project_documents import ProjectDocumentExtractionService
+
+    client = FakeProjectDocumentClient(_pdf_with_text("first project page", "second project page"))
+    project_id = UUID(client.rows[0]["project_id"])
+    document_id = UUID(client.rows[0]["id"])
+
+    result = ProjectDocumentExtractionService(client, "user-a").extract(project_id, document_id)
+
+    assert result.status == "extracted"
+    assert result.chunk_count == 2
+    assert result.report["duration_ms"] >= 0
+    assert client.filters == [
+        ("id", str(document_id)),
+        ("project_id", str(project_id)),
+        ("owner_id", "user-a"),
+    ]
+    assert client.downloads == [client.rows[0]["storage_path"]]
+    assert client.saved["result_chunks"] == [
+        {
+            "text": "first project page",
+            "page_number": 1,
+            "chunk_index": 1,
+            "locator_type": "page",
+            "locator": "Page 1",
+            "source_order": 1,
+            "document_format": "pdf",
+        },
+        {
+            "text": "second project page",
+            "page_number": 2,
+            "chunk_index": 1,
+            "locator_type": "page",
+            "locator": "Page 2",
+            "source_order": 2,
+            "document_format": "pdf",
+        },
+    ]
+
+
+def test_project_document_extraction_rejects_foreign_storage_path() -> None:
+    from app.upload.project_documents import ProjectDocumentExtractionService
+
+    client = FakeProjectDocumentClient(_pdf_with_text("private document"), storage_path="user-b/private.pdf")
+    project_id = UUID(client.rows[0]["project_id"])
+    document_id = UUID(client.rows[0]["id"])
+
+    with pytest.raises(HTTPException) as error:
+        ProjectDocumentExtractionService(client, "user-a").extract(project_id, document_id)
+
+    assert error.value.status_code == 403
+    assert client.downloads == []
+    assert client.saved == {}
+
+
+def test_project_document_extraction_returns_not_found_for_unowned_document() -> None:
+    from app.upload.project_documents import ProjectDocumentExtractionService
+
+    client = FakeProjectDocumentClient(_pdf_with_text("private document"), rows=[])
+    project_id = UUID("00000000-0000-0000-0000-000000000010")
+    document_id = UUID("00000000-0000-0000-0000-000000000011")
+
+    with pytest.raises(HTTPException) as error:
+        ProjectDocumentExtractionService(client, "user-a").extract(project_id, document_id)
+
+    assert error.value.status_code == 404
+    assert client.downloads == []
+    assert client.saved == {}
 
 
 def test_course_study_sources_filter_by_owner_and_course() -> None:
@@ -789,6 +918,45 @@ def test_course_extraction_propagates_jwt_to_storage_and_database(monkeypatch: p
     service = get_course_extraction_service(AuthenticatedUser(id="user-a", access_token="user-jwt"))
 
     result = service.extract(course_id)
+
+    assert result.status == "extracted"
+    assert len(requests) == 3
+    assert all(request.headers["authorization"] == "Bearer user-jwt" for request in requests)
+    assert requests[0].url.params["owner_id"] == "eq.user-a"
+
+
+def test_project_document_extraction_propagates_user_jwt_to_storage_and_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = UUID("00000000-0000-0000-0000-000000000010")
+    document_id = UUID("00000000-0000-0000-0000-000000000011")
+    storage_path = f"user-a/{project_id}/document.pdf"
+    pdf = _pdf_with_text("private project document")
+    requests = []
+
+    def send(client, request, **kwargs):
+        requests.append(request)
+        if request.url.path == "/rest/v1/project_documents":
+            return httpx.Response(200, request=request, json=[{
+                "id": str(document_id),
+                "project_id": str(project_id),
+                "storage_path": storage_path,
+                "content_type": "application/pdf",
+                "file_size": len(pdf),
+            }])
+        if request.url.path == f"/storage/v1/object/project-documents/{storage_path}":
+            return httpx.Response(200, request=request, content=pdf)
+        assert request.url.path == "/rest/v1/rpc/save_project_document_extraction"
+        return httpx.Response(200, request=request, json=[])
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    monkeypatch.setattr(project_documents_module, "get_settings", lambda: Settings(
+        "https://example.supabase.co", "test.api.key", "chunks", "test-model",
+    ))
+    user = AuthenticatedUser(id="user-a", access_token="user-jwt")
+    service = project_documents_module.get_project_document_extraction_service(user)
+
+    result = service.extract(project_id, document_id)
 
     assert result.status == "extracted"
     assert len(requests) == 3

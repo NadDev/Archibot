@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-from functools import partial
 from time import perf_counter
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -9,41 +8,24 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from supabase import Client, ClientOptions, create_client
+from supabase import ClientOptions, create_client
 
 from ..assistant import GeneratedCourseStudy, GenerationError, OpenAICompatibleAnswerGenerator
 from ..auth import AuthenticatedUser, get_current_user
 from ..config import get_settings
 from ..embeddings import get_embedding_provider
-from ..extraction import (
-    DocumentProcessingError,
-    extract_doc_chunks,
-    extract_docx_chunks,
-    extract_epub_chunks,
-    extract_image_chunks,
-    extract_pdf_chunks,
-    extract_ppt_chunks,
-    extract_pptx_chunks,
-)
 from ..schemas import ChunkMetadata, Citation, ChunkVisibility, RetrievedChunk, SourceType
+from .document_processing import (
+    EXTRACTORS,
+    process_document_bytes,
+    should_download_document,
+)
 
 
-MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 EMBEDDING_BACKFILL_BATCH_SIZE = 128
 MAX_EMBEDDING_BACKFILL_CHUNKS = 1024
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/courses", tags=["courses"])
-EXTRACTORS = {
-    "application/pdf": ("pdf", extract_pdf_chunks),
-    "application/msword": ("doc", extract_doc_chunks),
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ("docx", extract_docx_chunks),
-    "application/vnd.ms-powerpoint": ("ppt", extract_ppt_chunks),
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ("pptx", extract_pptx_chunks),
-    "application/epub+zip": ("epub", extract_epub_chunks),
-    "image/png": ("png", partial(extract_image_chunks, document_format="png")),
-    "image/jpeg": ("jpeg", partial(extract_image_chunks, document_format="jpeg")),
-    "image/webp": ("webp", partial(extract_image_chunks, document_format="webp")),
-}
 
 
 class ExtractionResult(BaseModel):
@@ -123,56 +105,23 @@ class CourseExtractionService:
         if not path.startswith(f"{self.owner_id}/") or ".." in path.split("/"):
             raise HTTPException(status_code=403, detail="Chemin de document non autorise.")
 
-        status = "extracted"
-        error = None
-        chunks = []
-        report: dict[str, Any] = {
-            "schema_version": 1,
-            "duration_ms": 0,
-            "source_count": 0,
-            "ocr_page_count": 0,
-            "average_ocr_confidence": None,
-            "pages": [],
-            "error": None,
-        }
-        document_format = "unsupported"
-        extraction_format = EXTRACTORS.get(course["content_type"])
-        if extraction_format is None:
-            status = "unsupported"
-            error = "Extraction non disponible pour ce format."
-            document_format = "unsupported"
-        else:
-            document_format, extractor = extraction_format
+        document_bytes = b""
+        if should_download_document(course["content_type"], course["file_size"]):
             try:
-                if not 0 < course["file_size"] <= MAX_DOCUMENT_BYTES:
-                    raise DocumentProcessingError("Le document doit faire entre 1 octet et 50 Mo.")
                 document_bytes = self.client.storage.from_("user-courses").download(path)
-                if len(document_bytes) > MAX_DOCUMENT_BYTES:
-                    raise DocumentProcessingError("Le document depasse 50 Mo.")
-                if document_format in {"pdf", "png", "jpeg", "webp"}:
-                    chunks = extractor(document_bytes, report=report)
-                else:
-                    chunks = extractor(document_bytes)
-                if document_format in {"png", "jpeg", "webp"} and not chunks:
-                    status = "image_only"
-                    report["image_only"] = True
-                if report["source_count"] == 0:
-                    report["source_count"] = len({
-                        (chunk.locator_type, chunk.source_order) for chunk in chunks
-                    })
-            except DocumentProcessingError as exc:
-                status = "failed"
-                error = str(exc)
             except Exception as exc:
                 raise HTTPException(status_code=502, detail="Lecture du fichier impossible. Reessayez.") from exc
-
+        processed = process_document_bytes(
+            course["content_type"],
+            course["file_size"],
+            document_bytes,
+        )
+        status = processed.status
+        error = processed.error
+        chunks = processed.chunks
+        document_format = processed.document_format
+        report = processed.report
         report["duration_ms"] = max(0, round((perf_counter() - started_at) * 1000))
-        report["error"] = error
-        report_pages = report["pages"]
-        report["ocr_page_count"] = len(report_pages)
-        confidences = [page["confidence"] for page in report_pages if page["confidence"] is not None]
-        if confidences:
-            report["average_ocr_confidence"] = round(sum(confidences) / len(confidences), 3)
         embeddings: list[list[float] | None] = [None] * len(chunks)
         if chunks and self.embeddings_enabled:
             try:

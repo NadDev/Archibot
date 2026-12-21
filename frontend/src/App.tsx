@@ -22,6 +22,7 @@ import {
   MoreHorizontal,
   Paperclip,
   Plus,
+  RefreshCw,
   Search,
   Send,
   Settings2,
@@ -37,8 +38,10 @@ import { supabase } from "./supabase";
 import { courseColumns, courseNameFromFile, courseSubjectCatalog, courseStudyYears, extractionLabels, mapCourse, uploadCourse, type CourseDocument, type CourseRow } from "./features/upload/courses";
 import { mapProjectDocument, projectDocumentColumns, uploadProjectDocument, type ProjectDocument, type ProjectDocumentRow } from "./features/upload/projects";
 import { backfillCourseEmbeddings, extractCourse } from "./features/extraction/courses";
+import { extractProjectDocument } from "./features/extraction/projectDocuments";
 import CourseExtractionStatus from "./features/extraction/CourseExtractionStatus";
 import CourseExtractedText from "./features/extraction/CourseExtractedText";
+import ProjectDocumentExtractedText from "./features/extraction/ProjectDocumentExtractedText";
 import { askAssistant, generateCourseStudy, ingestTextSource, type AssistantAnswer, type AssistantCitation, type CourseStudyMode, type CourseStudyResponse, type IngestSourceType } from "./features/assistant/api";
 import CourseStudyPanel from "./features/assistant/CourseStudyPanel";
 import { connectGoogleDrive, disconnectGoogleDrive, getGoogleDriveConfig, isGoogleDriveConfigured, prepareGoogleDrivePicker, saveGoogleDriveConfig, selectGoogleDriveFiles, type GoogleDriveConfig } from "./features/drive/googleDrive";
@@ -104,7 +107,7 @@ function getErrorMessage(error: unknown): string {
 
 function getTableSetupMessage(error: unknown, tableLabel: string, sqlFile: string): string {
   const message = getErrorMessage(error);
-  if (/PGRST205|could not find the table|schema cache|relation .* does not exist/i.test(message)) {
+  if (/PGRST204|PGRST205|could not find the table|schema cache|relation .* does not exist/i.test(message)) {
     return `La configuration ${tableLabel} manque dans Supabase. Exécute backend/sql/${sqlFile} dans le SQL Editor, puis réessaie.`;
   }
   return message;
@@ -166,9 +169,16 @@ function ProjectIcon({ kind }: { kind: Project["files"][number]["icon"] }) {
   return <FileText size={18} />;
 }
 
-function citationSourceTitle(citation: AssistantCitation, generalCourses: CourseDocument[], sectionTitle: string) {
+function citationSourceTitle(
+  citation: AssistantCitation,
+  generalCourses: CourseDocument[],
+  projectDocuments: ProjectDocument[],
+  sectionTitle: string,
+) {
   const course = generalCourses.find((item) => item.id === citation.source_id);
   if (course) return course.title;
+  const projectDocument = projectDocuments.find((item) => item.id === citation.source_id);
+  if (projectDocument) return projectDocument.name;
   const enteredTitle = citation.source_id.replace(/ \[archiprof:[a-f0-9-]+\]$/i, "").trim();
   if (enteredTitle !== citation.source_id) return enteredTitle;
   return sectionTitle === "Source réglementaire locale" ? "Référence réglementaire locale" : "Référence générale";
@@ -200,6 +210,8 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   const [drivePickerReady, setDrivePickerReady] = useState(false);
   const [extractingCourseIds, setExtractingCourseIds] = useState<string[]>([]);
   const extractionRequests = useRef(new Set<string>());
+  const [extractingProjectDocumentIds, setExtractingProjectDocumentIds] = useState<string[]>([]);
+  const projectDocumentExtractionRequests = useRef(new Set<string>());
   const [courseStudies, setCourseStudies] = useState<Record<string, CourseStudyResponse>>({});
   const [courseStudyPendingIds, setCourseStudyPendingIds] = useState<string[]>([]);
   const [courseStudyErrors, setCourseStudyErrors] = useState<Record<string, string>>({});
@@ -281,7 +293,11 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
         if (!isCurrent) return;
         if (documentError) {
           setProjects(mappedProjects);
-          setProjectDocumentsError(getTableSetupMessage(documentError, "des documents de projet", "project_documents.sql"));
+          setProjectDocumentsError(getTableSetupMessage(
+            documentError,
+            "des documents de projet",
+            "project_documents.sql puis project_document_extraction.sql",
+          ));
         } else {
           const documentsByProject = new Map<string, ProjectDocument[]>();
           for (const row of documentRows ?? []) {
@@ -648,6 +664,49 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
     }
   }
 
+  async function runProjectDocumentExtraction(projectId: string, documentId: string) {
+    if (projectDocumentExtractionRequests.current.has(documentId)) return;
+    projectDocumentExtractionRequests.current.add(documentId);
+    setExtractingProjectDocumentIds((ids) => [...ids, documentId]);
+    setProjects((items) => items.map((project) => project.id === projectId
+      ? {
+        ...project,
+        files: project.files.map((file) => file.id === documentId
+          ? { ...file, state: "Extraction en cours…", extractionError: null, extractionReport: null }
+          : file),
+      }
+      : project));
+    try {
+      const result = await extractProjectDocument(projectId, documentId);
+      setProjects((items) => items.map((project) => project.id === projectId
+        ? {
+          ...project,
+          files: project.files.map((file) => file.id === documentId
+            ? {
+              ...file,
+              state: extractionLabels[result.status],
+              extractionStatus: result.status,
+              extractionError: result.error,
+              extractionReport: result.report,
+            }
+            : file),
+        }
+        : project));
+    } catch (error) {
+      setProjects((items) => items.map((project) => project.id === projectId
+        ? {
+          ...project,
+          files: project.files.map((file) => file.id === documentId
+            ? { ...file, state: "Extraction à relancer", extractionStatus: "failed", extractionError: getErrorMessage(error) }
+            : file),
+        }
+        : project));
+    } finally {
+      projectDocumentExtractionRequests.current.delete(documentId);
+      setExtractingProjectDocumentIds((ids) => ids.filter((id) => id !== documentId));
+    }
+  }
+
   async function runCourseStudy(id: string, mode: CourseStudyMode) {
     if (courseStudyRequests.current.has(id)) return;
     courseStudyRequests.current.add(id);
@@ -941,7 +1000,7 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
               </div>
 
               {section === "chat" && <ChatView project={activeProject} chat={chat} question={question} imageFiles={chatImages} generalCourses={generalCourses} selectedCourseIds={courseContextByProject[activeProject.id] ?? []} isSubmitting={chatPendingProjectId !== null} isLoadingThisChat={chatPendingProjectId === activeProject.id} onToggleCourse={(courseId) => toggleCourseContext(activeProject.id, courseId)} onQuestion={setQuestion} onImageFiles={addChatImages} onRemoveImage={(index) => setChatImages((images) => images.filter((_, itemIndex) => itemIndex !== index))} onSubmit={addQuestion} onNavigate={selectSection} showAllHistory={showAllHistory} onShowHistory={() => setShowAllHistory((value) => !value)} />}
-              {section === "documents" && <DocumentsView project={activeProject} files={visibleFiles} linkedCourses={generalCourses.filter((course) => (courseContextByProject[activeProject.id] ?? []).includes(course.id))} search={fileSearch} onSearch={setFileSearch} onFiles={addFiles} onAddSource={addTextSource} sourceSaving={sourceSaving} uploadBusy={projectUploadBusy} documentsError={projectDocumentsError} driveImporting={driveImporting || (isGoogleDriveConfigured() && !drivePickerReady)} onImportDrive={() => { void importDriveFiles(activeProject.id); }} onReviewCourse={(courseId) => { openCourseLibrary(); setReviewingCourseId(courseId); }} onAnalyzeImage={attachProjectImage} />}
+              {section === "documents" && <DocumentsView project={activeProject} files={visibleFiles} linkedCourses={generalCourses.filter((course) => (courseContextByProject[activeProject.id] ?? []).includes(course.id))} search={fileSearch} onSearch={setFileSearch} onFiles={addFiles} onAddSource={addTextSource} sourceSaving={sourceSaving} uploadBusy={projectUploadBusy} documentsError={projectDocumentsError} extractingDocumentIds={extractingProjectDocumentIds} onExtractDocument={(documentId) => runProjectDocumentExtraction(activeProject.id, documentId)} driveImporting={driveImporting || (isGoogleDriveConfigured() && !drivePickerReady)} onImportDrive={() => { void importDriveFiles(activeProject.id); }} onReviewCourse={(courseId) => { openCourseLibrary(); setReviewingCourseId(courseId); }} onAnalyzeImage={attachProjectImage} />}
               {section === "exercises" && <ExercisesView answer={exerciseAnswer} submitted={exerciseSubmitted} onAnswer={setExerciseAnswer} onSubmit={submitExercise} />}
               {section === "notes" && <NotesView project={activeProject} onToast={showToast} />}
             </section>
@@ -1275,6 +1334,7 @@ function ChatView({
   const [citationPreview, setCitationPreview] = useState<{
     citation: AssistantCitation;
     course: CourseDocument | null;
+    projectDocument: ProjectDocument | null;
     sectionTitle: string;
     title: string;
     location: string | null;
@@ -1286,11 +1346,13 @@ function ChatView({
   const visibleMatchingCourses = matchingCourses.slice(0, 40);
   function openCitation(citation: AssistantCitation, sectionTitle: string, location: string | null) {
     const course = generalCourses.find((item) => item.id === citation.source_id) ?? null;
+    const projectDocument = project.files.find((item) => item.id === citation.source_id) ?? null;
     setCitationPreview({
       citation,
       course,
+      projectDocument,
       sectionTitle,
-      title: citationSourceTitle(citation, generalCourses, sectionTitle),
+      title: citationSourceTitle(citation, generalCourses, project.files, sectionTitle),
       location,
     });
   }
@@ -1315,7 +1377,7 @@ function ChatView({
               <div className="message-assistant-avatar"><img src={assistantPortrait} alt="" /></div>
               <div className="assistant-message-content"><div className="assistant-message-meta"><b>ArchiProf</b><time>{item.time}</time></div><p className="assistant-intro">{item.text}</p>
                 {item.error && <p role="alert">{item.error}</p>}
-                {item.answer && <StructuredAnswer answer={item.answer} generalCourses={generalCourses} onCitationClick={openCitation} />}
+                {item.answer && <StructuredAnswer answer={item.answer} generalCourses={generalCourses} projectDocuments={project.files} onCitationClick={openCitation} />}
               </div>
             </div>
           ))}
@@ -1342,20 +1404,42 @@ function ChatView({
           </header>
           {citationPreview.course
             ? <Suspense fallback={<p role="status">Chargement du document…</p>}><CourseDocumentPreview key={`${citationPreview.course.id}-${citationPreview.citation.page_number ?? 1}`} file={citationPreview.course} initialPage={citationPreview.citation.page_number ?? 1} /></Suspense>
-            : <blockquote className="citation-preview-excerpt">{citationPreview.citation.excerpt}</blockquote>}
+            : citationPreview.projectDocument
+              ? <div>
+                <Suspense fallback={<p role="status">Chargement du document…</p>}>
+                  <CourseDocumentPreview
+                    key={`${citationPreview.projectDocument.id}-${citationPreview.citation.page_number ?? 1}`}
+                    file={{ ...citationPreview.projectDocument, title: citationPreview.projectDocument.name }}
+                    bucket="project-documents"
+                    initialPage={citationPreview.citation.page_number ?? 1}
+                  />
+                </Suspense>
+                <ProjectDocumentExtractedText document={citationPreview.projectDocument} />
+              </div>
+              : <blockquote className="citation-preview-excerpt">{citationPreview.citation.excerpt}</blockquote>}
         </section>
       </div>}
     </div>
   );
 }
 
-function StructuredAnswer({ answer, generalCourses, onCitationClick }: {
+function StructuredAnswer({ answer, generalCourses, projectDocuments, onCitationClick }: {
   answer: AssistantAnswer;
   generalCourses: CourseDocument[];
+  projectDocuments: ProjectDocument[];
   onCitationClick: (citation: AssistantCitation, sectionTitle: string, location: string | null) => void;
 }) {
   const sections = [
     { title: "Dans tes cours", tag: "COURS", className: "course-answer", content: answer.cours },
+    {
+      title: "Dans les documents du projet",
+      tag: "PROJET",
+      className: "project-document-answer",
+      content: answer.documents_projet ?? {
+        text: "Aucun document de projet pertinent n'a été retrouvé.",
+        citations: [],
+      },
+    },
     { title: "Règle générale", tag: "GÉNÉRAL", className: "general-answer", content: answer.regle_generale },
     { title: "Source réglementaire locale", tag: "LOCAL", className: "local-answer", content: answer.source_reglementaire_locale },
   ];
@@ -1381,7 +1465,7 @@ function StructuredAnswer({ answer, generalCourses, onCitationClick }: {
               : citation.page_number
                 ? `Page ${citation.page_number}`
                 : citation.locator;
-            const sourceTitle = citationSourceTitle(citation, generalCourses, section.title);
+            const sourceTitle = citationSourceTitle(citation, generalCourses, projectDocuments, section.title);
             return (
               <button className="citation-link citation-link-button" type="button" key={`${citation.source_id}-${citationIndex}`} aria-label={`Ouvrir la source ${sourceTitle}${location ? `, ${location}` : ""}`} onClick={() => onCitationClick(citation, section.title, location ?? null)}>
                 <BookOpen size={14} />
@@ -1400,7 +1484,7 @@ function StructuredAnswer({ answer, generalCourses, onCitationClick }: {
   );
 }
 
-function DocumentsView({ project, files, linkedCourses, search, onSearch, onFiles, onAddSource, sourceSaving, uploadBusy, documentsError, driveImporting, onImportDrive, onReviewCourse, onAnalyzeImage }: {
+function DocumentsView({ project, files, linkedCourses, search, onSearch, onFiles, onAddSource, sourceSaving, uploadBusy, documentsError, extractingDocumentIds, onExtractDocument, driveImporting, onImportDrive, onReviewCourse, onAnalyzeImage }: {
   project: Project;
   files: Project["files"];
   linkedCourses: CourseDocument[];
@@ -1411,6 +1495,8 @@ function DocumentsView({ project, files, linkedCourses, search, onSearch, onFile
   sourceSaving: boolean;
   uploadBusy: boolean;
   documentsError: string;
+  extractingDocumentIds: string[];
+  onExtractDocument: (documentId: string) => void | Promise<void>;
   driveImporting: boolean;
   onImportDrive: () => void;
   onReviewCourse: (courseId: string) => void;
@@ -1453,13 +1539,36 @@ function DocumentsView({ project, files, linkedCourses, search, onSearch, onFile
         <div className="text-source-form-footer"><span>{sourceText.length.toLocaleString("fr-FR")} / 40 000 caractères</span><button className="primary-button" type="submit" disabled={sourceSaving || !sourceTitle.trim() || !sourceText.trim() || (sourceType === "local_regulation" && !sourceLocality.trim())}>{sourceSaving ? "Enregistrement…" : "Enregistrer la source"}<ArrowRight size={15} /></button></div>
       </form>}
       <div className="document-toolbar"><label className="search-box"><Search size={16} /><input value={search} onChange={(event) => onSearch(event.target.value)} placeholder="Rechercher un document" aria-label="Rechercher un document" /></label><button className="secondary-button" type="button" disabled={driveImporting} onClick={onImportDrive}><HardDriveDownload size={16} /> {driveImporting ? "Import Drive…" : "Importer depuis Google Drive"}</button></div>
-      <div className="document-table"><div className="document-table-header"><span>DOCUMENT</span><span>ÉTAT</span><span>SOURCE</span><span /></div>{files.length ? files.map((file) => <div className="document-row" key={file.id}><div className="document-name"><span className={`document-icon document-${file.icon}`}><ProjectIcon kind={file.icon} /></span><span><b>{file.name}</b><small>{file.meta}</small></span></div><span className="file-state"><i />{file.state}</span><span className="file-source">Projet</span><div className="document-row-actions"><button className="icon-button" type="button" title="Ouvrir le document" aria-label={`Ouvrir ${file.name}`} onClick={() => setPreviewDocument(file)}><BookOpen size={17} /></button>{file.icon === "image" && <button className="icon-button" type="button" title="Analyser avec l’IA" aria-label={`Analyser ${file.name} avec l’IA`} onClick={() => { void onAnalyzeImage(file); }}><Sparkles size={17} /></button>}</div></div>) : <div className="empty-documents"><span className="empty-icon"><FileText size={21} /></span><b>Aucun document trouvé</b><p>Ajoute un fichier ou modifie ta recherche.</p></div>}</div>
+      <div className="document-table">
+        <div className="document-table-header"><span>DOCUMENT</span><span>ÉTAT</span><span>SOURCE</span><span /></div>
+        {files.length ? files.map((file) => {
+          const extracting = extractingDocumentIds.includes(file.id);
+          const canExtract = file.extractionStatus === "pending" || file.extractionStatus === "failed" || file.extractionStatus === "unsupported";
+          return <div className="document-row" key={file.id}>
+            <div className="document-name">
+              <span className={`document-icon document-${file.icon}`}><ProjectIcon kind={file.icon} /></span>
+              <span><b>{file.name}</b><small>{file.meta}</small>{file.extractionError && <small role="alert">{file.extractionError}</small>}</span>
+            </div>
+            <span className="file-state"><i />{extracting ? "Extraction en cours…" : file.state}</span>
+            <span className="file-source">Projet</span>
+            <div className="document-row-actions">
+              {canExtract && <button className="icon-button" type="button" title={file.extractionStatus === "pending" ? "Extraire le texte" : "Réessayer l’extraction"} aria-label={`${file.extractionStatus === "pending" ? "Extraire le texte de" : "Réessayer l’extraction de"} ${file.name}`} onClick={() => { void onExtractDocument(file.id); }} disabled={extracting}><RefreshCw size={17} /></button>}
+              <button className="icon-button" type="button" title="Ouvrir le document" aria-label={`Ouvrir ${file.name}`} onClick={() => setPreviewDocument(file)}><BookOpen size={17} /></button>
+              {file.icon === "image" && <button className="icon-button" type="button" title="Analyser avec l’IA" aria-label={`Analyser ${file.name} avec l’IA`} onClick={() => { void onAnalyzeImage(file); }}><Sparkles size={17} /></button>}
+            </div>
+          </div>;
+        }) : <div className="empty-documents"><span className="empty-icon"><FileText size={21} /></span><b>Aucun document trouvé</b><p>Ajoute un fichier ou modifie ta recherche.</p></div>}
+      </div>
       {linkedCourses.length > 0 && <section className="project-linked-courses"><div className="section-heading-row"><div><h3>Cours associés au projet</h3><p>Ces sources sont disponibles dans l’assistant.</p></div><span className="muted-count">{linkedCourses.length}</span></div><div className="project-linked-course-list">{linkedCourses.map((course) => <article className="project-linked-course" key={course.id}><span className="document-icon document-pdf"><BookOpen size={17} /></span><span><b>{course.title}</b><small>{course.course} · {course.status}</small></span><button className="secondary-button" type="button" onClick={() => onReviewCourse(course.id)}>Réviser <ArrowRight size={14} /></button></article>)}</div></section>}
       <div className="document-footnote"><span><Check size={15} /> {files.length + linkedCourses.length} documents dans cet espace</span><button type="button" disabled={driveImporting} onClick={onImportDrive}>Importer depuis Drive <ArrowRight size={14} /></button></div>
       {previewDocument && <div className="citation-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPreviewDocument(null); }}>
         <section className="citation-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="project-document-preview-title">
           <header className="citation-preview-header"><div><span className="citation-preview-section">DOCUMENT DU PROJET</span><h2 id="project-document-preview-title">{previewDocument.name}</h2></div><button type="button" className="icon-button" aria-label="Fermer le document" onClick={() => setPreviewDocument(null)}><X size={18} /></button></header>
           <Suspense fallback={<p role="status">Chargement du document…</p>}><CourseDocumentPreview file={{ ...previewDocument, title: previewDocument.name }} bucket="project-documents" /></Suspense>
+          <p className="project-document-extraction-state">{previewDocument.state}</p>
+          {previewDocument.extractionError && <p role="alert">{previewDocument.extractionError}</p>}
+          {previewDocument.extractionReport && <p>Rapport : {previewDocument.extractionReport.duration_ms} ms · {previewDocument.extractionReport.source_count} source(s)</p>}
+          <ProjectDocumentExtractedText document={previewDocument} />
         </section>
       </div>}
     </section>
