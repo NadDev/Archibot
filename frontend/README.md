@@ -16,6 +16,10 @@ npm run dev
 npm run build
 ```
 
+## Déploiement Vercel
+
+Vercel utilise ce dossier (`frontend`) comme racine et déploie automatiquement chaque push sur `main`. Configurer les variables d’environnement listées dans la section Authentification Supabase avant le déploiement.
+
 ## Authentification Supabase
 
 En local, Vite lit `SUPABASE_URL` et `SUPABASE_PUBLISHABLE_KEY` depuis `backend/.env`. En déploiement, définir `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY` et `VITE_API_URL` dans l’environnement frontend. N’exposer aucune clé service ou secret au navigateur.
