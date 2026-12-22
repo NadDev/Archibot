@@ -241,8 +241,6 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   const [sourceSaving, setSourceSaving] = useState(false);
   const [projectUploadBusy, setProjectUploadBusy] = useState(false);
   const [showAllHistory, setShowAllHistory] = useState(false);
-  const [exerciseAnswer, setExerciseAnswer] = useState("");
-  const [exerciseSubmitted, setExerciseSubmitted] = useState(false);
 
   useEffect(() => {
     activeProjectIdRef.current = activeProjectId;
@@ -875,15 +873,6 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
     }
   }
 
-  function submitExercise(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!exerciseAnswer.trim()) {
-      showToast("Écris quelques lignes avant de demander une correction");
-      return;
-    }
-    setExerciseSubmitted(true);
-  }
-
   function selectSection(next: Section) {
     setSection(next);
     setMobileNavOpen(false);
@@ -1000,7 +989,7 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
 
               {section === "chat" && <ChatView project={activeProject} chat={chat} question={question} imageFiles={chatImages} generalCourses={generalCourses} selectedCourseIds={courseContextByProject[activeProject.id] ?? []} isSubmitting={chatPendingProjectId !== null} isLoadingThisChat={chatPendingProjectId === activeProject.id} onToggleCourse={(courseId) => toggleCourseContext(activeProject.id, courseId)} onQuestion={setQuestion} onImageFiles={addChatImages} onRemoveImage={(index) => setChatImages((images) => images.filter((_, itemIndex) => itemIndex !== index))} onSubmit={addQuestion} onNavigate={selectSection} showAllHistory={showAllHistory} onShowHistory={() => setShowAllHistory((value) => !value)} />}
               {section === "documents" && <DocumentsView project={activeProject} files={visibleFiles} linkedCourses={generalCourses.filter((course) => (courseContextByProject[activeProject.id] ?? []).includes(course.id))} search={fileSearch} onSearch={setFileSearch} onFiles={addFiles} onAddSource={addTextSource} sourceSaving={sourceSaving} uploadBusy={projectUploadBusy} documentsError={projectDocumentsError} extractingDocumentIds={extractingProjectDocumentIds} onExtractDocument={(documentId) => runProjectDocumentExtraction(activeProject.id, documentId)} driveImporting={driveImporting || (isGoogleDriveConfigured() && !drivePickerReady)} onImportDrive={() => { void importDriveFiles(activeProject.id); }} onReviewCourse={(courseId) => { openCourseLibrary(); setReviewingCourseId(courseId); }} onAnalyzeImage={attachProjectImage} />}
-              {section === "exercises" && <ExercisesView answer={exerciseAnswer} submitted={exerciseSubmitted} onAnswer={setExerciseAnswer} onSubmit={submitExercise} />}
+              {section === "exercises" && <ExercisesView />}
               {section === "notes" && <NotesView project={activeProject} onToast={showToast} />}
             </section>
           </div>
@@ -1581,12 +1570,11 @@ function DocumentsView({ project, files, linkedCourses, search, onSearch, onFile
   );
 }
 
-function ExercisesView({ answer, submitted, onAnswer, onSubmit }: { answer: string; submitted: boolean; onAnswer: (value: string) => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
+function ExercisesView() {
   return (
     <section className="feature-page exercise-page">
-      <div className="feature-page-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> APPRENTISSAGE ACTIF</div><h2>Exercices &amp; correction</h2><p>Entraîne-toi à argumenter tes choix de conception.</p></div><span className="demo-label"><Sparkles size={14} /> Exemple de parcours</span></div>
-      <div className="exercise-layout"><article className="exercise-card"><div className="exercise-card-top"><span className="exercise-number">EXERCICE 01</span><span className="difficulty-pill">Niveau débutant</span></div><h3>Choisir un système porteur</h3><p className="exercise-prompt">Une salle commune de 7 mètres de large doit rester dégagée de poteaux au centre. Cite deux systèmes que tu pourrais étudier et explique brièvement ce que tu comparerais.</p><div className="exercise-objective"><BookOpen size={15} /><span>Objectif : relier portée, structure et usage</span></div><form className="exercise-answer" onSubmit={onSubmit}><label htmlFor="exercise-response">TA RÉPONSE</label><textarea id="exercise-response" rows={5} value={answer} onChange={(event) => { onAnswer(event.target.value); }} placeholder="Décris tes pistes et ton raisonnement…" /><div className="exercise-answer-footer"><span>{answer.length} caractères · réponse non enregistrée</span><button className="primary-button" type="submit">Voir la correction <ArrowRight size={15} /></button></div></form></article><aside className="exercise-aside"><div className="progress-card"><div className="context-card-heading"><span className="context-icon context-icon-sage"><GraduationCap size={16} /></span><span>TA PROGRESSION</span></div><div className="progress-empty"><span>—</span><p>Les exercices terminés apparaîtront ici.</p></div><div className="progress-track"><span style={{ width: "0%" }} /></div><small>0 exercice terminé</small></div><div className="teacher-note"><Sparkles size={16} /><p>La correction t’aide à raisonner. Elle ne remplace pas le retour de ton enseignant.</p></div></aside></div>
-      {submitted && <div className="correction-panel" role="status"><div className="correction-heading"><span className="context-icon context-icon-sage"><Check size={16} /></span><div><b>Correction guidée · exemple</b><small>Cette correction n’analyse pas ta réponse.</small></div></div><p>Compare tes pistes selon la portée libre, la hauteur structurelle nécessaire, le matériau, les appuis et l’impact sur l’espace. Tu peux aussi demander à ton enseignant quels critères priment pour l’exercice.</p><div className="answer-hint"><Sparkles size={14} /> Essaie de justifier une piste à partir de l’usage de la salle.</div></div>}
+      <div className="feature-page-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> APPRENTISSAGE ACTIF</div><h2>Exercices</h2><p>Des exercices reliés à ton projet et à ses documents sont en préparation.</p></div></div>
+      <div className="file-notice" role="status"><span className="notice-icon"><Clock3 size={16} /></span><span><b>Rubrique temporairement en chantier</b> · Les exercices et corrections seront de retour lorsqu’ils pourront s’appuyer sur le contexte de ton projet.</span></div>
     </section>
   );
 }
