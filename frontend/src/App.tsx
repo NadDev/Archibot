@@ -540,7 +540,7 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
         text: answer.generation_status === "generated"
           ? "Réponse générée pour ce projet."
           : answer.generation_status === "no_sources"
-            ? "Aucune source pertinente n’a été retrouvée."
+            ? "Aucune source pertinente n’a été retrouvée et la génération IA n’est pas activée."
             : "Voici les passages retrouvés. Aucun modèle génératif n’a été utilisé.",
         time,
         answer,
@@ -897,7 +897,6 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
           <span className="brand-word">archi<span>prof</span><small>ATELIER D’APPRENTISSAGE</small></span>
         </button>
         <div className="topbar-right">
-          <span className="demo-pill"><span /> MODE DÉMONSTRATION</span>
           <button className="help-button" type="button" onClick={() => showToast("Centre d’aide : bientôt disponible")} aria-label="Aide"><CircleHelp size={18} /></button>
           <button className="secondary-button topbar-google-button" type="button" onClick={openGoogleSettings}><HardDriveDownload size={15} /><span>Google Drive</span></button>
           <button className="profile-chip authenticated-profile" type="button" onClick={onSignOut} aria-label={`Se déconnecter de ${displayName}`} title={userEmail}>
@@ -1328,7 +1327,8 @@ function ChatView({
   showAllHistory: boolean;
   onShowHistory: () => void;
 }) {
-  const recentQuestions = ["Comment réduire la portée en zone C ?", "Quelle ambiance pour le séjour ?", "Faire le point sur le concept", "Quelles références pour une façade active ?"];
+  const recentQuestions = chat.filter((item) => item.role === "student").slice().reverse();
+  const visibleRecentQuestions = showAllHistory ? recentQuestions : recentQuestions.slice(0, 3);
   const [coursePickerOpen, setCoursePickerOpen] = useState(false);
   const [courseSearch, setCourseSearch] = useState("");
   const [citationPreview, setCitationPreview] = useState<{
@@ -1367,7 +1367,7 @@ function ChatView({
   return (
     <div className="chat-layout">
       <section className="chat-panel" aria-label="Conversation avec ArchiProf">
-        <div className="chat-session-header"><div className="assistant-identity"><div className="assistant-avatar"><img src={assistantPortrait} alt="" /></div><div><b>ArchiProf</b><span>Assistant pédagogique · {project.name}</span></div><span className="online-status"><i /> Réponses avec sources</span></div><button className="session-menu" type="button" aria-label="Options de la conversation"><MoreHorizontal size={19} /></button></div>
+        <div className="chat-session-header"><div className="assistant-identity"><div className="assistant-avatar"><img src={assistantPortrait} alt="" /></div><div><b>ArchiProf</b><span>Assistant pédagogique · {project.name}</span></div><span className="online-status"><i /> Réponses avec sources</span></div></div>
         <div className="chat-messages">
           <div className="date-divider"><span>Aujourd’hui</span></div>
           {chat.map((item) => item.role === "student" ? (
@@ -1394,7 +1394,7 @@ function ChatView({
         <section className="context-card project-context-card"><div className="context-card-heading"><span className="context-icon context-icon-sage"><FolderKanban size={16} /></span><span>CONTEXTE DU PROJET</span><button type="button" aria-label="Plus d’options"><MoreHorizontal size={17} /></button></div><h3>{project.name}</h3><p>{project.summary}</p><div className="context-tags"><span>{project.type}</span><span>{project.location}</span></div><button className="context-link" type="button" onClick={() => onNavigate("notes")}>Voir les notes du projet <ArrowRight size={14} /></button></section>
         <section className="context-card general-course-context"><div className="context-card-heading"><span className="context-icon context-icon-blue"><BookOpen size={16} /></span><span>COURS GÉNÉRAUX</span><span className="context-count">{selectedCourseIds.length}</span></div><p className="context-helper">{selectedCourseIds.length ? "Cours associés à ce projet." : "Aucun cours associé à ce projet."}</p>{selectedCourses.length > 0 && <div className="course-context-list">{selectedCourses.map((course) => <div className="course-context-option" key={course.id}><span><b>{course.course}</b><small>{course.title}</small></span><button className="course-context-remove" type="button" aria-label={`Retirer ${course.title} du projet`} onClick={() => onToggleCourse(course.id)}><X size={14} /></button></div>)}</div>}<button className="context-link" type="button" onClick={() => setCoursePickerOpen((open) => !open)}>{coursePickerOpen ? "Fermer la sélection" : "Ajouter ou retirer des cours"}<ArrowRight size={14} /></button>{coursePickerOpen && <div className="course-context-picker"><input type="search" aria-label="Rechercher un cours général" placeholder="Rechercher un cours…" value={courseSearch} onChange={(event) => setCourseSearch(event.target.value)} /><div className="course-context-list">{visibleMatchingCourses.length ? visibleMatchingCourses.map((course) => <label className="course-context-option" key={course.id}><input type="checkbox" checked={selectedCourseIds.includes(course.id)} onChange={() => onToggleCourse(course.id)} /><span><b>{course.course}</b><small>{course.title} · {course.studyYear}</small></span></label>) : <p className="course-context-empty">{generalCourses.length ? "Aucun cours ne correspond à cette recherche." : "Ajoute d’abord des cours dans ta bibliothèque."}</p>}</div>{matchingCourses.length > visibleMatchingCourses.length && <small className="course-context-note">40 résultats affichés. Précise la recherche pour affiner.</small>}</div>}<p className="context-prototype-note">Association enregistrée · analyse documentaire à venir</p></section>
         <section className="context-card sources-card"><div className="context-card-heading"><span className="context-icon context-icon-clay"><LibraryBig size={16} /></span><span>SOURCES DU PROJET</span><button type="button" aria-label="Voir les documents" onClick={() => onNavigate("documents")}><ArrowRight size={16} /></button></div><div className="source-count"><b>{project.files.length}</b><span>documents associés</span></div><div className="source-mini-list">{project.files.slice(0, 3).map((file) => <div className="source-mini" key={file.id}><span className="mini-file-icon"><ProjectIcon kind={file.icon} /></span><span><b>{file.name}</b><small>{file.state}</small></span></div>)}</div><button className="context-link" type="button" onClick={() => onNavigate("documents")}>Ouvrir la bibliothèque <ArrowRight size={14} /></button></section>
-        <section className="context-card history-card"><div className="context-card-heading"><span className="context-icon context-icon-blue"><Clock3 size={16} /></span><span>HISTORIQUE RÉCENT</span></div><div className="history-list">{recentQuestions.slice(0, showAllHistory ? 4 : 3).map((item, index) => <button type="button" className="history-item" key={item} onClick={() => document.getElementById(`message-${chat[Math.min(index * 2 + 1, chat.length - 1)]?.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}><span className="history-index">0{index + 1}</span><span><b>{item}</b><small>{index === 0 ? "Aujourd’hui · 10:46" : index === 1 ? "Hier · 16:12" : "Mardi · 09:30"}</small></span><ChevronRight size={15} /></button>)}</div><button className="context-link" type="button" onClick={onShowHistory}>{showAllHistory ? "Réduire l’historique" : "Voir l’historique complet"}<ArrowRight size={14} /></button></section>
+        <section className="context-card history-card"><div className="context-card-heading"><span className="context-icon context-icon-blue"><Clock3 size={16} /></span><span>HISTORIQUE RÉCENT</span></div><div className="history-list">{visibleRecentQuestions.length ? visibleRecentQuestions.map((item, index) => <button type="button" className="history-item" key={item.id} onClick={() => document.getElementById(`message-${item.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}><span className="history-index">{String(index + 1).padStart(2, "0")}</span><span><b>{item.text}</b><small>{item.time}</small></span><ChevronRight size={15} /></button>) : <p className="context-helper">Tes questions récentes apparaîtront ici.</p>}</div>{recentQuestions.length > 3 && <button className="context-link" type="button" onClick={onShowHistory}>{showAllHistory ? "Réduire l’historique" : "Voir l’historique complet"}<ArrowRight size={14} /></button>}</section>
       </aside>
       {citationPreview && <div className="citation-preview-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setCitationPreview(null); }}>
         <section className="citation-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="citation-preview-title">
@@ -1443,7 +1443,13 @@ function StructuredAnswer({ answer, generalCourses, projectDocuments, onCitation
     { title: "Règle générale", tag: "GÉNÉRAL", className: "general-answer", content: answer.regle_generale },
     { title: "Source réglementaire locale", tag: "LOCAL", className: "local-answer", content: answer.source_reglementaire_locale },
   ];
-  const hasCitations = sections.some((section) => section.content.citations.length > 0);
+  const generalText = answer.regle_generale.text.trim();
+  const hasGeneralAnswer = answer.generation_status === "generated"
+    && !/^Aucune? (?:règle|regle) (?:générale|generale) pertinente/i.test(generalText);
+  const relevantSections = sections.filter((section) =>
+    section.content.citations.length > 0 || (section.className === "general-answer" && hasGeneralAnswer),
+  );
+  const hasCitations = relevantSections.some((section) => section.content.citations.length > 0);
   const generationLabel = answer.generation_status === "generated"
     ? hasCitations ? "Réponse générée avec sources" : "Réponse générée sans source"
     : answer.generation_status === "no_sources"
@@ -1452,9 +1458,9 @@ function StructuredAnswer({ answer, generalCourses, projectDocuments, onCitation
   return (
     <div className="answer-structure">
       <span className="source-tag answer-mode-label">{generationLabel}</span>
-      {sections.map((section, index) => (
+      {relevantSections.map((section, index) => (
         <article className={`answer-section ${section.className}`} key={section.title}>
-          <div className="answer-section-title"><span className="answer-section-mark">0{index + 1}</span><span>{section.title}</span><span className="source-tag">{section.tag}</span></div>
+          <div className="answer-section-title"><span className="answer-section-mark">{String(index + 1).padStart(2, "0")}</span><span>{section.title}</span><span className="source-tag">{section.tag}</span></div>
           <p>{section.content.text}</p>
           {section.content.citations.map((citation, citationIndex) => {
             const slideLocator = citation.locator?.toLocaleLowerCase().startsWith("diapositive")
@@ -1479,7 +1485,7 @@ function StructuredAnswer({ answer, generalCourses, projectDocuments, onCitation
           })}
         </article>
       ))}
-      {answer.warning_no_source && answer.warning_no_source !== answer.source_reglementaire_locale.text && <div className="answer-hint"><Sparkles size={14} /> {answer.warning_no_source}</div>}
+      {!relevantSections.length && answer.warning_no_source && answer.warning_no_source !== answer.source_reglementaire_locale.text && <div className="answer-hint"><Sparkles size={14} /> {answer.warning_no_source}</div>}
     </div>
   );
 }
