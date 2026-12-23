@@ -325,6 +325,71 @@ def test_assistant_answer_structure() -> None:
     assert [item["source_id"] for item in body["source_reglementaire_locale"]["citations"]] == ["plu-lyon-uab"]
 
 
+def test_assistant_generates_general_answer_without_relevant_sources() -> None:
+    from app.assistant import GeneratedAssistantAnswer, GeneratedSection
+    from app.main import get_answer_generator
+
+    captured: dict[str, object] = {}
+
+    class GeneralAnswerGenerator:
+        def generate(self, question, sources, image_attachments=None):
+            captured["question"] = question
+            captured["sources"] = sources
+            return GeneratedAssistantAnswer(
+                cours=GeneratedSection(text="Aucun passage de cours pertinent.", citation_refs=[]),
+                regle_generale=GeneratedSection(
+                    text="Pour réduire les apports solaires, combinez protections extérieures et ventilation.",
+                    citation_refs=[],
+                ),
+                source_reglementaire_locale=GeneratedSection(
+                    text="Aucune source réglementaire locale fournie.",
+                    citation_refs=[],
+                ),
+                documents_projet=GeneratedSection(
+                    text="Aucun document de projet pertinent.",
+                    citation_refs=[],
+                ),
+            )
+
+    app.dependency_overrides[get_answer_generator] = lambda: GeneralAnswerGenerator()
+    response = client.post(
+        "/v1/assistant/answer",
+        json={
+            "question": "Comment réduire la surchauffe estivale d'une maison ?",
+            "project_id": "empty-project",
+            "conversation_history": [
+                {"role": "user", "content": "Je travaille sur une maison à Lyon."},
+                {"role": "assistant", "content": "Tu peux étudier les protections solaires."},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "maison à Lyon" in captured["question"]
+    assert "Question actuelle" in captured["question"]
+    assert captured["sources"] == []
+    assert body["generation_status"] == "generated"
+    assert "protections extérieures" in body["regle_generale"]["text"]
+    assert body["regle_generale"]["citations"] == []
+
+
+def test_assistant_rejects_oversized_conversation_history() -> None:
+    response = client.post(
+        "/v1/assistant/answer",
+        json={
+            "question": "Question actuelle",
+            "project_id": "demo-project",
+            "conversation_history": [
+                {"role": "user", "content": f"Message {index}"}
+                for index in range(17)
+            ],
+        },
+    )
+
+    assert response.status_code == 422
+
+
 def test_project_document_chunks_are_retrieved_and_cited_in_their_section() -> None:
     from app.assistant import GeneratedAssistantAnswer, GeneratedSection
     from app.main import get_answer_generator

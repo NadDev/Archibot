@@ -49,6 +49,11 @@ export type AssistantProjectContext = {
   summary: string;
 };
 
+export type ConversationMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
 export type IngestSourceType = "general" | "local_regulation";
 
 export async function generateCourseStudy(courseId: string, mode: CourseStudyMode): Promise<CourseStudyResponse> {
@@ -136,6 +141,7 @@ export async function askAssistant(
   projectId: string,
   projectContext?: AssistantProjectContext,
   imageFiles: File[] = [],
+  conversationHistory: ConversationMessage[] = [],
 ): Promise<AssistantAnswer> {
   const imageAttachments = await Promise.all(imageFiles.map(async (file) => {
     const dataUrl = await new Promise<string>((resolve, reject) => {
@@ -153,6 +159,7 @@ export async function askAssistant(
       question,
       project_id: projectId,
       top_k: 5,
+      ...(conversationHistory.length ? { conversation_history: conversationHistory } : {}),
       ...(projectContext ? { project_context: projectContext } : {}),
       ...(imageAttachments.length ? { image_attachments: imageAttachments } : {}),
     }),

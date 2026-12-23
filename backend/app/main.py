@@ -10,6 +10,8 @@ from .assistant import (
     AnswerGenerator,
     GenerationError,
     GeneratedAssistantAnswer,
+    GeneratedProjectExercise,
+    GeneratedProjectExerciseCorrection,
     GeneratedSection,
     OpenAICompatibleAnswerGenerator,
 )
@@ -26,6 +28,12 @@ from .schemas import (
     IngestResponse,
     AssistantResponse,
     Citation,
+    ProjectExerciseCorrectionRequest,
+    ProjectExerciseCorrectionResponse,
+    ProjectExerciseGenerateRequest,
+    ProjectExerciseGenerateResponse,
+    ProjectContext,
+    ChunkVisibility,
     ResponseSection,
     RetrievedChunk,
     RetrievalQuery,
@@ -243,9 +251,15 @@ def assistant_answer(
             detail="Un fournisseur IA compatible avec les images est requis pour cette demande.",
         )
 
+    previous_questions = [
+        message.content
+        for message in request.conversation_history
+        if message.role == "user"
+    ][-2:]
+    retrieval_question = " ".join([*previous_questions, request.question])
     items = _retrieve_for_user(
         RetrievalQuery(
-            question=request.question,
+            question=retrieval_question,
             project_id=request.project_id,
             top_k=request.top_k,
             locality=request.locality,
@@ -273,13 +287,22 @@ def assistant_answer(
 
     if answer_generator is not None:
         generation_question = request.question
+        if request.conversation_history:
+            history = "\n".join(
+                f"{'Étudiant' if message.role == 'user' else 'ArchiProf'}: {message.content}"
+                for message in request.conversation_history
+            )
+            generation_question = (
+                "Historique récent de la conversation (contexte uniquement, pas une source):\n"
+                f"{history}\n\nQuestion actuelle de l'étudiant: {request.question}"
+            )
         if request.project_context:
             context = request.project_context
             generation_question = (
                 "Contexte du projet:\n"
                 f"Nom: {context.name}\nType: {context.project_type}\n"
                 f"Lieu: {context.location or 'non précisé'}\nRésumé: {context.summary or 'non précisé'}\n\n"
-                f"Question de l'étudiant: {request.question}"
+                f"{generation_question}"
             )
         try:
             if request.image_attachments:
@@ -327,4 +350,132 @@ def assistant_answer(
         documents_projet=project_documents_section,
         warning_no_source=warning,
         generation_status="retrieval_only" if items else "no_sources",
+    )
+
+
+def get_project_exercise_generator() -> OpenAICompatibleAnswerGenerator | None:
+    if settings.llm_provider == "disabled":
+        return None
+    if settings.llm_provider != "openai-compatible":
+        raise HTTPException(status_code=503, detail="Fournisseur IA non pris en charge.")
+    if not settings.llm_base_url or not settings.llm_model:
+        return None
+    return OpenAICompatibleAnswerGenerator(settings)
+
+
+def _retrieve_project_document_chunks(
+    project_id: str,
+    question: str,
+    user: AuthenticatedUser,
+) -> list[RetrievedChunk]:
+    query = RetrievalQuery(question=question, project_id=project_id, top_k=20, min_score=0.0)
+    store = _chunk_store_for(user)
+    chunks = store.list_chunks(project_id=project_id, owner_id=user.id)
+    project_documents = [
+        chunk for chunk in chunks
+        if chunk[1].source_type == SourceType.PROJECT_DOCUMENT
+        and chunk[1].project_id == project_id
+        and chunk[1].visibility == ChunkVisibility.PRIVATE
+    ]
+    return retrieve_chunks(query=query, chunks=project_documents)[:10]
+
+
+def _project_context_text(context: ProjectContext) -> str:
+    return (
+        f"Nom: {context.name}\nType: {context.project_type}\n"
+        f"Lieu: {context.location or 'non précisé'}\nRésumé: {context.summary or 'non précisé'}"
+    )
+
+
+def _exercise_citations(refs: list[str], sources: list[RetrievedChunk]) -> list[Citation]:
+    citation_by_ref = {
+        f"S{index}": _citation_for(source)
+        for index, source in enumerate(sources, start=1)
+    }
+    return [citation_by_ref[ref] for ref in dict.fromkeys(refs) if ref in citation_by_ref]
+
+
+@app.post(
+    "/v1/projects/{project_id}/exercises/generate",
+    response_model=ProjectExerciseGenerateResponse,
+)
+def generate_project_exercise(
+    project_id: str,
+    request: ProjectExerciseGenerateRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    generator: OpenAICompatibleAnswerGenerator | None = Depends(get_project_exercise_generator),
+) -> ProjectExerciseGenerateResponse:
+    context_text = _project_context_text(request.project_context)
+    sources = _retrieve_project_document_chunks(
+        project_id,
+        f"{context_text}\nObjectif: {request.focus}",
+        user,
+    )
+    if not sources:
+        raise HTTPException(
+            status_code=409,
+            detail="Aucun document de projet extrait n'est disponible pour créer un exercice.",
+        )
+    if generator is None:
+        raise HTTPException(status_code=503, detail="La génération des exercices n'est pas activée.")
+    try:
+        generated: GeneratedProjectExercise = generator.generate_project_exercise(
+            context_text,
+            request.focus,
+            sources,
+        )
+    except GenerationError as exc:
+        raise HTTPException(status_code=502, detail="L'agent n'a pas pu créer l'exercice.") from exc
+    citations = _exercise_citations(generated.citation_refs, sources)
+    if not citations:
+        raise HTTPException(status_code=502, detail="L'exercice généré ne cite aucun document du projet.")
+    return ProjectExerciseGenerateResponse(
+        project_id=project_id,
+        title=generated.title,
+        prompt=generated.prompt,
+        objective=generated.objective,
+        difficulty=generated.difficulty,
+        criteria=generated.criteria,
+        citations=citations,
+    )
+
+
+@app.post(
+    "/v1/projects/{project_id}/exercises/correction",
+    response_model=ProjectExerciseCorrectionResponse,
+)
+def correct_project_exercise(
+    project_id: str,
+    request: ProjectExerciseCorrectionRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    generator: OpenAICompatibleAnswerGenerator | None = Depends(get_project_exercise_generator),
+) -> ProjectExerciseCorrectionResponse:
+    context_text = _project_context_text(request.project_context)
+    sources = _retrieve_project_document_chunks(
+        project_id,
+        f"{request.exercise_prompt}\n{' '.join(request.criteria)}",
+        user,
+    )
+    if not sources:
+        raise HTTPException(
+            status_code=409,
+            detail="Les documents du projet ne sont plus disponibles pour corriger cet exercice.",
+        )
+    if generator is None:
+        raise HTTPException(status_code=503, detail="La génération des exercices n'est pas activée.")
+    try:
+        generated: GeneratedProjectExerciseCorrection = generator.correct_project_exercise(
+            context_text,
+            request.exercise_prompt,
+            request.criteria,
+            request.student_answer,
+            sources,
+        )
+    except GenerationError as exc:
+        raise HTTPException(status_code=502, detail="L'agent n'a pas pu corriger la réponse.") from exc
+    return ProjectExerciseCorrectionResponse(
+        feedback=generated.feedback,
+        strengths=generated.strengths,
+        next_steps=generated.next_steps,
+        citations=_exercise_citations(generated.citation_refs, sources),
     )

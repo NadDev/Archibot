@@ -88,6 +88,35 @@ class ProjectContext(BaseModel):
     summary: str = Field(default="", max_length=1000)
 
 
+class ProjectExerciseGenerateRequest(BaseModel):
+    project_context: ProjectContext
+    focus: str = Field(default="un enjeu du projet", min_length=3, max_length=200)
+
+
+class ProjectExerciseGenerateResponse(BaseModel):
+    project_id: str
+    title: str
+    prompt: str
+    objective: str
+    difficulty: Literal["débutant", "intermédiaire", "avancé"]
+    criteria: List[str]
+    citations: List[Citation] = Field(default_factory=list)
+
+
+class ProjectExerciseCorrectionRequest(BaseModel):
+    project_context: ProjectContext
+    exercise_prompt: str = Field(min_length=20, max_length=1200)
+    criteria: List[str] = Field(min_length=2, max_length=5)
+    student_answer: str = Field(min_length=1, max_length=4000)
+
+
+class ProjectExerciseCorrectionResponse(BaseModel):
+    feedback: str
+    strengths: List[str] = Field(default_factory=list)
+    next_steps: List[str] = Field(default_factory=list)
+    citations: List[Citation] = Field(default_factory=list)
+
+
 class ImageAttachment(BaseModel):
     content_type: Literal["image/jpeg", "image/png", "image/webp"]
     data: str = Field(min_length=1, max_length=7_000_000)
@@ -104,6 +133,11 @@ class ImageAttachment(BaseModel):
         return value
 
 
+class ConversationMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
 class AskRequest(BaseModel):
     question: str = Field(min_length=3)
     project_id: str = Field(min_length=1)
@@ -111,6 +145,7 @@ class AskRequest(BaseModel):
     locality: Optional[str] = None
     project_context: Optional[ProjectContext] = None
     image_attachments: List[ImageAttachment] = Field(default_factory=list, max_length=3)
+    conversation_history: List[ConversationMessage] = Field(default_factory=list, max_length=16)
 
 
 class IngestChunk(BaseModel):
