@@ -337,6 +337,8 @@ def test_structured_generator_sends_project_sources_and_parses_both_responses(mo
     assert exercise.citation_refs == ["S1"]
     assert correction.citation_refs == ["S1"]
     assert captured_payloads[0]["response_format"]["json_schema"]["name"] == "archiprof_project_exercise"
+    assert captured_payloads[0]["response_format"]["json_schema"]["schema"]["properties"]["citation_refs"]["minItems"] == 1
+    assert captured_payloads[1]["response_format"]["json_schema"]["schema"]["properties"]["citation_refs"]["minItems"] == 1
     assert "source_id=project-document-1" in captured_payloads[0]["messages"][1]["content"]
     assert "Concevoir sur un terrain en pente" in captured_payloads[0]["messages"][1]["content"]
     assert "Comment la cour est-elle utilisée ?" in captured_payloads[0]["messages"][1]["content"]
