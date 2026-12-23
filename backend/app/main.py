@@ -406,9 +406,10 @@ def generate_project_exercise(
     generator: OpenAICompatibleAnswerGenerator | None = Depends(get_project_exercise_generator),
 ) -> ProjectExerciseGenerateResponse:
     context_text = _project_context_text(request.project_context)
+    topic = request.topic.strip()
     sources = _retrieve_project_document_chunks(
         project_id,
-        f"{context_text}\nObjectif: {request.focus}",
+        f"{context_text}\nObjectif: {request.focus}\nSujet: {topic}",
         user,
     )
     if not sources:
@@ -423,6 +424,7 @@ def generate_project_exercise(
             context_text,
             request.focus,
             sources,
+            topic=topic,
         )
     except GenerationError as exc:
         raise HTTPException(status_code=502, detail="L'agent n'a pas pu créer l'exercice.") from exc

@@ -91,6 +91,7 @@ class ProjectContext(BaseModel):
 class ProjectExerciseGenerateRequest(BaseModel):
     project_context: ProjectContext
     focus: str = Field(default="un enjeu du projet", min_length=3, max_length=200)
+    topic: str = Field(default="", max_length=300)
 
 
 class ProjectExerciseGenerateResponse(BaseModel):

@@ -1,0 +1,80 @@
+.exercise-focus-control {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.exercise-focus-help {
+  margin: 0;
+  max-width: 38rem;
+  font-size: 12px;
+  line-height: 1.45;
+  opacity: 0.72;
+}
+
+.exercise-topic-field {
+  display: grid;
+  gap: 7px;
+  margin: 16px 0 12px;
+  max-width: 620px;
+}
+
+.exercise-topic-field > label span {
+  font-weight: 400;
+  opacity: 0.7;
+}
+
+.exercise-topic-field input {
+  width: 100%;
+}
+
+.exercise-source-guide {
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.exercise-source-guide-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+  line-height: 1.5;
+}
+
+.exercise-source-guide-copy b {
+  display: block;
+  margin-bottom: 3px;
+}
+
+.exercise-source-guide .context-link {
+  flex: 0 0 auto;
+}
+
+.exercise-source-list .source-mini {
+  min-width: 0;
+}
+
+.exercise-source-list .source-mini > span:last-child {
+  min-width: 0;
+}
+
+.exercise-source-list .source-mini b {
+  overflow-wrap: anywhere;
+}
+
+.exercise-source-more {
+  display: block;
+  margin-top: 8px;
+  opacity: 0.72;
+}
+
+.exercise-source-empty {
+  margin: 10px 0;
+  font-size: 12px;
+  line-height: 1.45;
+  opacity: 0.75;
+}
+
+@media (max-width: 640px) {
+  .exercise-source-guide .context-link {
+    margin-left: 28px;
+  }
+}

@@ -61,11 +61,13 @@ def _project_context() -> dict[str, object]:
 def test_generate_project_exercise_uses_only_project_documents_and_valid_citations(exercise_client) -> None:
     captured_sources: list[RetrievedChunk] = []
     captured_focus = ""
+    captured_topic = ""
 
     class FakeGenerator:
-        def generate_project_exercise(self, context, focus, sources):
-            nonlocal captured_focus
+        def generate_project_exercise(self, context, focus, sources, topic=""):
+            nonlocal captured_focus, captured_topic
             captured_focus = focus
+            captured_topic = topic
             captured_sources.extend(sources)
             return GeneratedProjectExercise(
                 title="Concevoir autour de la cour",
@@ -79,7 +81,11 @@ def test_generate_project_exercise_uses_only_project_documents_and_valid_citatio
     app.dependency_overrides[get_project_exercise_generator] = lambda: FakeGenerator()
     response = exercise_client.post(
         f"/v1/projects/{PROJECT_ID}/exercises/generate",
-        json={"project_context": _project_context(), "focus": "Programme et usages"},
+        json={
+            "project_context": _project_context(),
+            "focus": "Programme et usages",
+            "topic": "Concevoir sur un terrain en pente",
+        },
     )
 
     assert response.status_code == 200
@@ -87,6 +93,7 @@ def test_generate_project_exercise_uses_only_project_documents_and_valid_citatio
     assert body["title"] == "Concevoir autour de la cour"
     assert [source.metadata.source_id for source in captured_sources] == [DOCUMENT_ID]
     assert captured_focus == "Programme et usages"
+    assert captured_topic == "Concevoir sur un terrain en pente"
     assert len(body["citations"]) == 1
     assert body["citations"][0]["source_id"] == DOCUMENT_ID
     assert body["citations"][0]["page_number"] == 3
@@ -192,7 +199,12 @@ def test_structured_generator_sends_project_sources_and_parses_both_responses(mo
     source = RetrievedChunk(text=text, metadata=metadata, score=1.0)
     generator = OpenAICompatibleAnswerGenerator(settings)
 
-    exercise = generator.generate_project_exercise("Projet: maison des associations", "Programme et usages", [source])
+    exercise = generator.generate_project_exercise(
+        "Projet: maison des associations",
+        "Programme et usages",
+        [source],
+        topic="Concevoir sur un terrain en pente",
+    )
     correction = generator.correct_project_exercise(
         "Projet: maison des associations",
         exercise.prompt,
@@ -205,4 +217,5 @@ def test_structured_generator_sends_project_sources_and_parses_both_responses(mo
     assert correction.citation_refs == ["S1"]
     assert captured_payloads[0]["response_format"]["json_schema"]["name"] == "archiprof_project_exercise"
     assert "source_id=project-document-1" in captured_payloads[0]["messages"][1]["content"]
+    assert "Concevoir sur un terrain en pente" in captured_payloads[0]["messages"][1]["content"]
     assert "La cour est un lieu de rencontre." in captured_payloads[1]["messages"][1]["content"]

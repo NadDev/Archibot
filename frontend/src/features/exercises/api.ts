@@ -27,11 +27,12 @@ export async function generateProjectExercise(
   projectId: string,
   projectContext: AssistantProjectContext,
   focus: string,
+  topic: string,
 ): Promise<ProjectExercise> {
   const response = await apiFetch(`v1/projects/${encodeURIComponent(projectId)}/exercises/generate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ project_context: projectContext, focus }),
+    body: JSON.stringify({ project_context: projectContext, focus, topic }),
     signal: AbortSignal.timeout(90_000),
   });
   if (!response.ok) throw await readApiError(response);

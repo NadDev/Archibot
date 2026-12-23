@@ -15,6 +15,7 @@ import {
   FolderKanban,
   GraduationCap,
   HardDriveDownload,
+  Hammer,
   LibraryBig,
   LogOut,
   Menu,
@@ -25,7 +26,6 @@ import {
   RefreshCw,
   Search,
   Send,
-  Settings2,
   Sparkles,
   Trash2,
   Upload,
@@ -53,6 +53,11 @@ const assistantPortrait = new URL("../../docs/image.png", import.meta.url).href;
 const CourseDocumentPreview = lazy(() => import("./features/extraction/CourseDocumentPreview"));
 
 type Section = "chat" | "documents" | "exercises" | "notes";
+type WorkspaceLocation =
+  | { view: "projects" }
+  | { view: "courses"; reviewingCourseId: string | null }
+  | { view: "google-settings" }
+  | { view: "project"; projectId: string; section: Section };
 type ProjectStatus = "En cours" | "À reprendre" | "Terminé";
 type ProjectNote = { id: string; label: string; text: string; created: string; tone: "clay" | "sage" | "blue" };
 type Project = {
@@ -233,6 +238,7 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   const [projectSaving, setProjectSaving] = useState(false);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const activeProjectIdRef = useRef(activeProjectId);
+  const workspaceLocationRef = useRef<WorkspaceLocation>({ view: "projects" });
   const [showCourseLibrary, setShowCourseLibrary] = useState(false);
   const [showGoogleSettings, setShowGoogleSettings] = useState(false);
   const [googleAccountEmail, setGoogleAccountEmail] = useState<string | null>(null);
@@ -276,12 +282,41 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   const [chatImages, setChatImages] = useState<File[]>([]);
   const [chat, setChat] = useState<ChatItem[]>([]);
   const [chatByProject, setChatByProject] = useState<Record<string, ChatItem[]>>(() => readChatHistory(userId));
+  const chatByProjectRef = useRef(chatByProject);
+  chatByProjectRef.current = chatByProject;
   const [chatPendingProjectId, setChatPendingProjectId] = useState<string | null>(null);
   const [chatHistoryLoadingProjectId, setChatHistoryLoadingProjectId] = useState<string | null>(null);
   const [fileSearch, setFileSearch] = useState("");
   const [sourceSaving, setSourceSaving] = useState(false);
   const [projectUploadBusy, setProjectUploadBusy] = useState(false);
   const [showAllHistory, setShowAllHistory] = useState(false);
+
+  useEffect(() => {
+    const initialLocation: WorkspaceLocation = { view: "projects" };
+    workspaceLocationRef.current = initialLocation;
+    const currentState = window.history.state;
+    window.history.replaceState({
+      ...(currentState && typeof currentState === "object" ? currentState : {}),
+      archiprofLocation: initialLocation,
+    }, "");
+
+    function restoreLocation(event: PopStateEvent) {
+      const location = (event.state as { archiprofLocation?: WorkspaceLocation } | null)?.archiprofLocation;
+      if (!location) return;
+      workspaceLocationRef.current = location;
+      const projectId = location.view === "project" ? location.projectId : null;
+      setActiveProjectId(projectId);
+      setShowCourseLibrary(location.view === "courses");
+      setShowGoogleSettings(location.view === "google-settings");
+      setReviewingCourseId(location.view === "courses" ? location.reviewingCourseId : null);
+      setSection(location.view === "project" ? location.section : "chat");
+      if (projectId) setChat(chatByProjectRef.current[projectId] ?? []);
+      setMobileNavOpen(false);
+    }
+
+    window.addEventListener("popstate", restoreLocation);
+    return () => window.removeEventListener("popstate", restoreLocation);
+  }, []);
 
   useEffect(() => {
     activeProjectIdRef.current = activeProjectId;
@@ -470,12 +505,23 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
     `${course.title} ${course.course} ${course.subject} ${course.studyYear}`.toLowerCase().includes(projectCourseSearch.toLowerCase()),
   ), [generalCourses, projectCourseSearch]);
 
+  function rememberWorkspaceLocation(location: WorkspaceLocation) {
+    if (JSON.stringify(workspaceLocationRef.current) === JSON.stringify(location)) return;
+    const currentState = window.history.state;
+    window.history.pushState({
+      ...(currentState && typeof currentState === "object" ? currentState : {}),
+      archiprofLocation: location,
+    }, "");
+    workspaceLocationRef.current = location;
+  }
+
   function showToast(message: string) {
     setToast(message);
     window.setTimeout(() => setToast(""), 2600);
   }
 
   function openProject(projectId: string) {
+    rememberWorkspaceLocation({ view: "project", projectId, section: "chat" });
     setActiveProjectId(projectId);
     setShowCourseLibrary(false);
     setShowGoogleSettings(false);
@@ -493,20 +539,23 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   }
 
   function openProjects() {
+    rememberWorkspaceLocation({ view: "projects" });
     setActiveProjectId(null);
     setShowCourseLibrary(false);
     setShowGoogleSettings(false);
     setReviewingCourseId(null);
   }
 
-  function openCourseLibrary() {
+  function openCourseLibrary(reviewingCourseId: string | null = null) {
+    rememberWorkspaceLocation({ view: "courses", reviewingCourseId });
     setActiveProjectId(null);
     setShowCourseLibrary(true);
     setShowGoogleSettings(false);
-    setReviewingCourseId(null);
+    setReviewingCourseId(reviewingCourseId);
   }
 
   function openGoogleSettings() {
+    rememberWorkspaceLocation({ view: "google-settings" });
     setActiveProjectId(null);
     setShowCourseLibrary(false);
     setShowGoogleSettings(true);
@@ -585,6 +634,7 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
       setNewProjectCourseIds([]);
       setProjectCourseSearch("");
       setShowCreate(false);
+      rememberWorkspaceLocation({ view: "project", projectId: project.id, section: "chat" });
       setActiveProjectId(project.id);
       setSection("chat");
       showToast("Projet enregistré.");
@@ -976,6 +1026,7 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   }
 
   function selectSection(next: Section) {
+    if (activeProjectId) rememberWorkspaceLocation({ view: "project", projectId: activeProjectId, section: next });
     setSection(next);
     setMobileNavOpen(false);
   }
@@ -988,7 +1039,6 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
           <span className="brand-word">archi<span>prof</span><small>ATELIER D’APPRENTISSAGE</small></span>
         </button>
         <div className="topbar-right">
-          <button className="help-button" type="button" onClick={() => showToast("Centre d’aide : bientôt disponible")} aria-label="Aide"><CircleHelp size={18} /></button>
           <button className="secondary-button topbar-google-button" type="button" onClick={openGoogleSettings}><HardDriveDownload size={15} /><span>Google Drive</span></button>
           <button className="profile-chip authenticated-profile" type="button" onClick={onSignOut} aria-label={`Se déconnecter de ${displayName}`} title={userEmail}>
             <span className="profile-avatar">{displayName.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase()}</span><span className="profile-name">{displayName}</span><LogOut size={15} />
@@ -1021,9 +1071,9 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
               onSaveClassification={updateGeneralCourseClassification}
               onDownload={downloadGeneralCourse}
               onDelete={deleteGeneralCourse}
-              onReview={setReviewingCourseId}
+              onReview={(courseId) => openCourseLibrary(courseId)}
               onBack={openProjects}
-              onExitReview={() => setReviewingCourseId(null)}
+              onExitReview={() => openCourseLibrary()}
               onRetry={() => setCoursesReloadKey((key) => key + 1)}
               onExtract={runCourseExtraction}
               onIndex={runCourseEmbeddingBackfill}
@@ -1070,7 +1120,6 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
               </nav>
               <div className="sidebar-bottom">
                 <div className="side-tip"><Sparkles size={16} /><span>Chaque projet garde son propre contexte et ses documents.</span></div>
-                <button className="sidebar-settings" type="button" onClick={() => showToast("Paramètres du projet · bientôt disponibles")}><Settings2 size={17} /> Paramètres du projet</button>
               </div>
             </aside>
 
@@ -1083,22 +1132,17 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
                     <h1>{activeProject.name}</h1>
                     <p>{activeProject.term} <span>·</span> {activeProject.location}</p>
                   </div>
-                  <div className="heading-actions">
-                    <button className="icon-button" type="button" onClick={() => showToast("Options du projet · bientôt disponibles")} aria-label="Plus d’options"><MoreHorizontal size={20} /></button>
-                  </div>
                 </div>
               </div>
 
               {section === "chat" && <ChatView project={activeProject} chat={chat} question={question} imageFiles={chatImages} generalCourses={generalCourses} selectedCourseIds={courseContextByProject[activeProject.id] ?? []} isSubmitting={chatPendingProjectId !== null} isLoadingThisChat={chatPendingProjectId === activeProject.id} isHistoryLoading={chatHistoryLoadingProjectId === activeProject.id} onToggleCourse={(courseId) => toggleCourseContext(activeProject.id, courseId)} onQuestion={setQuestion} onImageFiles={addChatImages} onRemoveImage={(index) => setChatImages((images) => images.filter((_, itemIndex) => itemIndex !== index))} onSubmit={addQuestion} onNavigate={selectSection} showAllHistory={showAllHistory} onShowHistory={() => setShowAllHistory((value) => !value)} />}
-              {section === "documents" && <DocumentsView project={activeProject} files={visibleFiles} linkedCourses={generalCourses.filter((course) => (courseContextByProject[activeProject.id] ?? []).includes(course.id))} search={fileSearch} onSearch={setFileSearch} onFiles={addFiles} onAddSource={addTextSource} sourceSaving={sourceSaving} uploadBusy={projectUploadBusy} documentsError={projectDocumentsError} extractingDocumentIds={extractingProjectDocumentIds} onExtractDocument={(documentId) => runProjectDocumentExtraction(activeProject.id, documentId)} driveImporting={driveImporting || (isGoogleDriveConfigured() && !drivePickerReady)} onImportDrive={() => { void importDriveFiles(activeProject.id); }} onReviewCourse={(courseId) => { openCourseLibrary(); setReviewingCourseId(courseId); }} onAnalyzeImage={attachProjectImage} />}
+              {section === "documents" && <DocumentsView project={activeProject} files={visibleFiles} linkedCourses={generalCourses.filter((course) => (courseContextByProject[activeProject.id] ?? []).includes(course.id))} search={fileSearch} onSearch={setFileSearch} onFiles={addFiles} onAddSource={addTextSource} sourceSaving={sourceSaving} uploadBusy={projectUploadBusy} documentsError={projectDocumentsError} extractingDocumentIds={extractingProjectDocumentIds} onExtractDocument={(documentId) => runProjectDocumentExtraction(activeProject.id, documentId)} driveImporting={driveImporting || (isGoogleDriveConfigured() && !drivePickerReady)} onImportDrive={() => { void importDriveFiles(activeProject.id); }} onReviewCourse={(courseId) => openCourseLibrary(courseId)} onAnalyzeImage={attachProjectImage} />}
               {section === "exercises" && <ProjectExercises key={activeProject.id} project={{ id: activeProject.id, name: activeProject.name, project_type: activeProject.type, location: activeProject.location || null, summary: activeProject.summary }} documents={activeProject.files} onShowDocuments={() => selectSection("documents")} />}
-              {section === "notes" && <NotesView project={activeProject} onToast={showToast} />}
+              {section === "notes" && <NotesView project={activeProject} />}
             </section>
           </div>
         )}
       </main>
-
-      <footer className="demo-footer"><span className="demo-footer-dot" /> Projets enregistrés dans ton compte <span>·</span> Documents, notes et conversations encore en démonstration</footer>
 
       {showCreate && <CreateProjectDialog name={newName} type={newType} description={newSummary} courses={visibleProjectCourses} coursesLoading={coursesLoading} coursesError={coursesError} courseSearch={projectCourseSearch} selectedCourseIds={newProjectCourseIds} saving={projectSaving} onName={setNewName} onType={setNewType} onDescription={setNewSummary} onCourseSearch={setProjectCourseSearch} onToggleCourse={(courseId) => setNewProjectCourseIds((current) => current.includes(courseId) ? current.filter((id) => id !== courseId) : [...current, courseId])} onClose={() => setShowCreate(false)} onSubmit={createProject} />}
       {toast && <div className="toast-message" role="status"><Check size={16} />{toast}</div>}
@@ -1196,7 +1240,7 @@ function ProjectsHome({
 
       <section className="projects-section" aria-labelledby="projects-title">
         <div className="section-heading-row">
-          <div><h2 id="projects-title">Mes projets <span className="muted-count">{loading ? "…" : projects.length}</span></h2><p>Tes projets sont enregistrés; les documents et échanges seront connectés ensuite.</p></div>
+          <div><h2 id="projects-title">Mes projets <span className="muted-count">{loading ? "…" : projects.length}</span></h2><p>Retrouve tes projets, leurs documents et tes conversations avec l’assistant.</p></div>
           <label className="search-box project-search"><Search size={17} /><input value={search} onChange={(event) => onSearch(event.target.value)} placeholder="Rechercher un projet" aria-label="Rechercher un projet" />{search && <button type="button" onClick={() => onSearch("")} aria-label="Effacer la recherche"><X size={15} /></button>}</label>
         </div>
         {loading ? (
@@ -1209,10 +1253,10 @@ function ProjectsHome({
             <button className="new-project-card" type="button" onClick={onCreate}><span className="new-project-icon"><Plus size={21} /></span><b>Commencer un nouveau projet</b><span>Un nouvel espace, prêt à prendre forme.</span><span className="new-project-arrow"><ArrowRight size={16} /></span></button>
           </div>
         ) : (
-          <div className="empty-projects"><span className="empty-icon"><FolderKanban size={22} /></span><h3>{search ? "Aucun projet trouvé" : "Ton espace commence ici"}</h3><p>{search ? "Essaie un autre nom ou efface ta recherche." : "Clique sur « Nouveau projet », donne-lui un nom et un type. Tu pourras ensuite y organiser ton travail d’architecture; les documents, notes et conversations seront raccordés dans une prochaine étape."}</p><button type="button" className="text-button" onClick={onCreate}>{search ? "Créer un projet" : "Créer mon premier projet"} <ArrowRight size={15} /></button></div>
+          <div className="empty-projects"><span className="empty-icon"><FolderKanban size={22} /></span><h3>{search ? "Aucun projet trouvé" : "Ton espace commence ici"}</h3><p>{search ? "Essaie un autre nom ou efface ta recherche." : "Crée un projet pour y rassembler son contexte, ses documents et tes échanges avec l’assistant."}</p><button type="button" className="text-button" onClick={onCreate}>{search ? "Créer un projet" : "Créer mon premier projet"} <ArrowRight size={15} /></button></div>
         )}
       </section>
-      <div className="home-bottom-note"><span className="note-sparkle"><Sparkles size={17} /></span><p><b>Un espace par idée.</b> Les documents et échanges seront rattachés à chaque projet dans une prochaine étape.</p><span className="note-illustration" aria-hidden="true">⌁</span></div>
+      <div className="home-bottom-note"><span className="note-sparkle"><Sparkles size={17} /></span><p><b>Un espace par idée.</b> Chaque projet garde son propre contexte, ses documents et ses conversations.</p><span className="note-illustration" aria-hidden="true">⌁</span></div>
     </section>
   );
 }
@@ -1674,9 +1718,9 @@ function DocumentsView({ project, files, linkedCourses, search, onSearch, onFile
   );
 }
 
-function NotesView({ project, onToast }: { project: Project; onToast: (message: string) => void }) {
+function NotesView({ project }: { project: Project }) {
   return (
-    <section className="feature-page notes-page"><div className="feature-page-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> CARNET DE PROJET</div><h2>Notes de projet</h2><p>Les idées et décisions à garder près de toi pour « {project.name} ».</p></div><button className="secondary-button" type="button" onClick={() => onToast("Création de note à connecter au stockage")}><Plus size={16} /> Ajouter une note</button></div><div className="notes-board">{project.notes.map((note) => <article className={`note-card note-card-${note.tone}`} key={note.id}><span className="note-card-label">{note.label}</span><p>{note.text}</p><small>{note.created}</small></article>)}<button className="new-note-card" type="button" onClick={() => onToast("Création de note à connecter au stockage")}><Plus size={19} /><span>Ajouter une note</span></button></div><div className="file-notice"><span className="notice-icon"><CircleHelp size={16} /></span><span><b>Notes d’exemple</b> · Chaque projet affiche ses propres notes. Elles ne sont pas encore enregistrées.</span></div></section>
+    <section className="feature-page notes-page"><div className="feature-page-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> EN CHANTIER</div><h2>Notes de projet</h2><p>Les idées et décisions à garder près de toi pour « {project.name} ».</p></div></div>{project.notes.length ? <div className="notes-board">{project.notes.map((note) => <article className={`note-card note-card-${note.tone}`} key={note.id}><span className="note-card-label">{note.label}</span><p>{note.text}</p><small>{note.created}</small></article>)}</div> : <div className="empty-projects"><span className="empty-icon"><Hammer size={22} /></span><h3>Espace en chantier</h3><p>La prise de notes n’est pas encore disponible pour ce projet.</p></div>}</section>
   );
 }
 
