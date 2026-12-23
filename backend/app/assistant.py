@@ -386,7 +386,10 @@ class OpenAICompatibleAnswerGenerator:
                 "criteria": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 5},
                 "citation_refs": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "items": {
+                        "type": "string",
+                        **({"enum": [f"S{index}" for index in range(1, len(sources) + 1)]} if sources else {}),
+                    },
                     **({"minItems": 1} if sources else {}),
                 },
             },
@@ -439,7 +442,10 @@ class OpenAICompatibleAnswerGenerator:
                 "next_steps": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
                 "citation_refs": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "items": {
+                        "type": "string",
+                        **({"enum": [f"S{index}" for index in range(1, len(sources) + 1)]} if sources else {}),
+                    },
                     **({"minItems": 1} if sources else {}),
                 },
             },
