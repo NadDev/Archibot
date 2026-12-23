@@ -384,7 +384,12 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
           cachedIds.add(messageId);
           return [restored];
         });
-        const conversation = cachedOrder.length === restoredMessages.length ? cachedOrder : restoredMessages;
+        const studentMessages = restoredMessages.filter((item) => item.role === "student");
+        const assistantMessages = restoredMessages.filter((item) => item.role === "assistant");
+        const hasCompleteTurns = studentMessages.length === assistantMessages.length;
+        const conversation = hasCompleteTurns
+          ? studentMessages.flatMap((studentMessage, index) => [studentMessage, assistantMessages[index]])
+          : cachedOrder.length === restoredMessages.length ? cachedOrder : restoredMessages;
         setChatByProject((items) => ({ ...items, [projectId]: conversation }));
         if (activeProjectIdRef.current === projectId) setChat(conversation);
       } catch (error) {
