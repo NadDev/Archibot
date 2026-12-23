@@ -42,8 +42,10 @@ import { extractProjectDocument } from "./features/extraction/projectDocuments";
 import CourseExtractionStatus from "./features/extraction/CourseExtractionStatus";
 import CourseExtractedText from "./features/extraction/CourseExtractedText";
 import ProjectDocumentExtractedText from "./features/extraction/ProjectDocumentExtractedText";
-import { askAssistant, generateCourseStudy, ingestTextSource, type AssistantAnswer, type AssistantCitation, type CourseStudyMode, type CourseStudyResponse, type IngestSourceType } from "./features/assistant/api";
+import { askAssistant, generateCourseStudy, ingestTextSource, type AssistantAnswer, type AssistantCitation, type ConversationMessage, type CourseStudyMode, type CourseStudyResponse, type IngestSourceType } from "./features/assistant/api";
+import { loadProjectChat, saveProjectChatMessages, type ChatMessageToSave } from "./features/assistant/chatHistory";
 import CourseStudyPanel from "./features/assistant/CourseStudyPanel";
+import ProjectExercises from "./features/exercises/ProjectExercises";
 import { connectGoogleDrive, disconnectGoogleDrive, getGoogleDriveConfig, isGoogleDriveConfigured, prepareGoogleDrivePicker, saveGoogleDriveConfig, selectGoogleDriveFiles, type GoogleDriveConfig } from "./features/drive/googleDrive";
 import "./features/assistant/assistant.css";
 
@@ -77,7 +79,7 @@ type ProjectRow = {
   term: string;
   summary: string;
 };
-type ChatItem = { id: number; role: "student" | "assistant"; text: string; time: string; imageNames?: string[]; answer?: AssistantAnswer; error?: string };
+type ChatItem = { id: number; messageId?: string; createdAt?: string; role: "student" | "assistant"; text: string; time: string; imageNames?: string[]; answer?: AssistantAnswer; error?: string };
 
 function readChatHistory(userId: string): Record<string, ChatItem[]> {
   try {
@@ -111,6 +113,44 @@ function getTableSetupMessage(error: unknown, tableLabel: string, sqlFile: strin
     return `La configuration ${tableLabel} manque dans Supabase. Exécute backend/sql/${sqlFile} dans le SQL Editor, puis réessaie.`;
   }
   return message;
+}
+
+function chatMessageToSave(item: ChatItem): ChatMessageToSave {
+  return {
+    id: item.messageId ?? crypto.randomUUID(),
+    role: item.role,
+    content: item.text,
+    imageNames: item.imageNames,
+    answer: item.answer,
+    createdAt: item.createdAt ?? new Date().toISOString(),
+  };
+}
+
+function assistantContextText(answer: AssistantAnswer): string {
+  const sections = [
+    answer.cours.citations.length ? `Cours: ${answer.cours.text}` : "",
+    answer.documents_projet.citations.length ? `Projet: ${answer.documents_projet.text}` : "",
+    answer.regle_generale.text ? `Conseil général: ${answer.regle_generale.text}` : "",
+    answer.source_reglementaire_locale.citations.length
+      ? `Réglementation locale: ${answer.source_reglementaire_locale.text}`
+      : "",
+  ].filter(Boolean);
+  return sections.join("\n").slice(0, 2000);
+}
+
+function conversationHistoryFromChat(messages: ChatItem[]): ConversationMessage[] {
+  const history: ConversationMessage[] = [];
+  for (const item of messages) {
+    if (item.role === "student") {
+      history.push({ role: "user", content: item.text.slice(0, 2000) });
+      continue;
+    }
+    if (item.answer) {
+      const content = assistantContextText(item.answer);
+      if (content) history.push({ role: "assistant", content });
+    }
+  }
+  return history.slice(-16);
 }
 
 const studyYearOptions = courseStudyYears;
@@ -237,12 +277,11 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
   const [chat, setChat] = useState<ChatItem[]>([]);
   const [chatByProject, setChatByProject] = useState<Record<string, ChatItem[]>>(() => readChatHistory(userId));
   const [chatPendingProjectId, setChatPendingProjectId] = useState<string | null>(null);
+  const [chatHistoryLoadingProjectId, setChatHistoryLoadingProjectId] = useState<string | null>(null);
   const [fileSearch, setFileSearch] = useState("");
   const [sourceSaving, setSourceSaving] = useState(false);
   const [projectUploadBusy, setProjectUploadBusy] = useState(false);
   const [showAllHistory, setShowAllHistory] = useState(false);
-  const [exerciseAnswer, setExerciseAnswer] = useState("");
-  const [exerciseSubmitted, setExerciseSubmitted] = useState(false);
 
   useEffect(() => {
     activeProjectIdRef.current = activeProjectId;
@@ -266,6 +305,52 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
       showToast("L’historique n’a pas pu être enregistré sur cet appareil.");
     }
   }, [chatByProject, userId]);
+
+  useEffect(() => {
+    const projectId: string = activeProjectId ?? "";
+    if (!projectId) return;
+    let isCurrent = true;
+    setChatHistoryLoadingProjectId(projectId);
+    async function loadConversation() {
+      try {
+        const storedMessages = await loadProjectChat(projectId);
+        if (!isCurrent) return;
+        if (!storedMessages.length) {
+          const cachedMessages = (chatByProject[projectId] ?? [])
+            .filter((item) => item.role === "student" || item.answer);
+          if (!cachedMessages.length) return;
+          const legacyMessages = cachedMessages.map((item) => ({
+            ...item,
+            messageId: item.messageId ?? `legacy-${projectId}-${item.role}-${item.id}`,
+            createdAt: item.createdAt ?? new Date().toISOString(),
+          }));
+          await saveProjectChatMessages(projectId, legacyMessages.map(chatMessageToSave));
+          if (!isCurrent) return;
+          setChatByProject((items) => ({ ...items, [projectId]: legacyMessages }));
+          setChat(legacyMessages);
+          return;
+        }
+        const restoredMessages: ChatItem[] = storedMessages.map((item, index) => ({
+          id: Date.parse(item.created_at) + index,
+          messageId: item.id,
+          createdAt: item.created_at,
+          role: item.role,
+          text: item.content,
+          time: new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit" }).format(new Date(item.created_at)),
+          imageNames: item.image_names,
+          ...(item.answer ? { answer: item.answer } : {}),
+        }));
+        setChatByProject((items) => ({ ...items, [projectId]: restoredMessages }));
+        if (activeProjectIdRef.current === projectId) setChat(restoredMessages);
+      } catch (error) {
+        if (isCurrent) showToast(getTableSetupMessage(error, "l’historique des conversations", "project_chat_messages.sql"));
+      } finally {
+        if (isCurrent) setChatHistoryLoadingProjectId(null);
+      }
+    }
+    void loadConversation();
+    return () => { isCurrent = false; };
+  }, [activeProjectId, userId]);
 
   useEffect(() => {
     let isCurrent = true;
@@ -515,27 +600,35 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
     event.preventDefault();
     const questionText = question.trim();
     const images = chatImages;
-    if ((!questionText && !images.length) || !activeProjectId || chatPendingProjectId) return;
+    if ((!questionText && !images.length) || !activeProjectId || chatPendingProjectId || chatHistoryLoadingProjectId === activeProjectId) return;
     const text = questionText || "Analyse cette image pour mon projet.";
     const projectId = activeProjectId;
+    const conversationHistory = conversationHistoryFromChat(chat);
     const time = new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit" }).format(new Date());
-    const studentMessage: ChatItem = { id: Date.now(), role: "student", text, time, imageNames: images.map((image) => image.name) };
+    const studentMessage: ChatItem = { id: Date.now(), messageId: crypto.randomUUID(), createdAt: new Date().toISOString(), role: "student", text, time, imageNames: images.map((image) => image.name) };
     const pendingChat = [...chat, studentMessage];
     setChat(pendingChat);
     setChatByProject((items) => ({ ...items, [projectId]: pendingChat }));
     setQuestion("");
     setChatPendingProjectId(projectId);
     try {
+      try {
+        await saveProjectChatMessages(projectId, [chatMessageToSave(studentMessage)]);
+      } catch (error) {
+        showToast(`Question non enregistrée dans l’historique : ${getTableSetupMessage(error, "l’historique des conversations", "project_chat_messages.sql")}`);
+      }
       const projectContext = activeProject ? {
         name: activeProject.name,
         project_type: activeProject.type,
         location: activeProject.location || null,
         summary: activeProject.summary,
       } : undefined;
-      const answer = await askAssistant(text, projectId, projectContext, images);
+      const answer = await askAssistant(text, projectId, projectContext, images, conversationHistory);
       setChatImages([]);
       const assistantMessage: ChatItem = {
         id: Date.now(),
+        messageId: crypto.randomUUID(),
+        createdAt: new Date().toISOString(),
         role: "assistant",
         text: answer.generation_status === "generated"
           ? "Réponse générée pour ce projet."
@@ -547,6 +640,11 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
       };
       const updatedChat = [...pendingChat, assistantMessage];
       setChatByProject((items) => ({ ...items, [projectId]: updatedChat }));
+      try {
+        await saveProjectChatMessages(projectId, [chatMessageToSave(assistantMessage)]);
+      } catch (error) {
+        showToast(`Réponse reçue, mais historique non enregistré : ${getTableSetupMessage(error, "l’historique des conversations", "project_chat_messages.sql")}`);
+      }
       if (activeProjectIdRef.current === projectId) {
         setChat(updatedChat);
         window.setTimeout(() => document.getElementById(`message-${assistantMessage.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 30);
@@ -554,6 +652,8 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
     } catch (error) {
       const assistantMessage: ChatItem = {
         id: Date.now(),
+        messageId: crypto.randomUUID(),
+        createdAt: new Date().toISOString(),
         role: "assistant",
         text: "La recherche n’a pas abouti.",
         time,
@@ -875,15 +975,6 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
     }
   }
 
-  function submitExercise(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!exerciseAnswer.trim()) {
-      showToast("Écris quelques lignes avant de demander une correction");
-      return;
-    }
-    setExerciseSubmitted(true);
-  }
-
   function selectSection(next: Section) {
     setSection(next);
     setMobileNavOpen(false);
@@ -998,9 +1089,9 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
                 </div>
               </div>
 
-              {section === "chat" && <ChatView project={activeProject} chat={chat} question={question} imageFiles={chatImages} generalCourses={generalCourses} selectedCourseIds={courseContextByProject[activeProject.id] ?? []} isSubmitting={chatPendingProjectId !== null} isLoadingThisChat={chatPendingProjectId === activeProject.id} onToggleCourse={(courseId) => toggleCourseContext(activeProject.id, courseId)} onQuestion={setQuestion} onImageFiles={addChatImages} onRemoveImage={(index) => setChatImages((images) => images.filter((_, itemIndex) => itemIndex !== index))} onSubmit={addQuestion} onNavigate={selectSection} showAllHistory={showAllHistory} onShowHistory={() => setShowAllHistory((value) => !value)} />}
+              {section === "chat" && <ChatView project={activeProject} chat={chat} question={question} imageFiles={chatImages} generalCourses={generalCourses} selectedCourseIds={courseContextByProject[activeProject.id] ?? []} isSubmitting={chatPendingProjectId !== null} isLoadingThisChat={chatPendingProjectId === activeProject.id} isHistoryLoading={chatHistoryLoadingProjectId === activeProject.id} onToggleCourse={(courseId) => toggleCourseContext(activeProject.id, courseId)} onQuestion={setQuestion} onImageFiles={addChatImages} onRemoveImage={(index) => setChatImages((images) => images.filter((_, itemIndex) => itemIndex !== index))} onSubmit={addQuestion} onNavigate={selectSection} showAllHistory={showAllHistory} onShowHistory={() => setShowAllHistory((value) => !value)} />}
               {section === "documents" && <DocumentsView project={activeProject} files={visibleFiles} linkedCourses={generalCourses.filter((course) => (courseContextByProject[activeProject.id] ?? []).includes(course.id))} search={fileSearch} onSearch={setFileSearch} onFiles={addFiles} onAddSource={addTextSource} sourceSaving={sourceSaving} uploadBusy={projectUploadBusy} documentsError={projectDocumentsError} extractingDocumentIds={extractingProjectDocumentIds} onExtractDocument={(documentId) => runProjectDocumentExtraction(activeProject.id, documentId)} driveImporting={driveImporting || (isGoogleDriveConfigured() && !drivePickerReady)} onImportDrive={() => { void importDriveFiles(activeProject.id); }} onReviewCourse={(courseId) => { openCourseLibrary(); setReviewingCourseId(courseId); }} onAnalyzeImage={attachProjectImage} />}
-              {section === "exercises" && <ExercisesView answer={exerciseAnswer} submitted={exerciseSubmitted} onAnswer={setExerciseAnswer} onSubmit={submitExercise} />}
+              {section === "exercises" && <ProjectExercises key={activeProject.id} project={{ id: activeProject.id, name: activeProject.name, project_type: activeProject.type, location: activeProject.location || null, summary: activeProject.summary }} documents={activeProject.files} onShowDocuments={() => selectSection("documents")} />}
               {section === "notes" && <NotesView project={activeProject} onToast={showToast} />}
             </section>
           </div>
@@ -1302,6 +1393,7 @@ function ChatView({
   onToggleCourse,
   isSubmitting,
   isLoadingThisChat,
+  isHistoryLoading,
   onQuestion,
   onImageFiles,
   onRemoveImage,
@@ -1318,6 +1410,7 @@ function ChatView({
   selectedCourseIds: string[];
   isSubmitting: boolean;
   isLoadingThisChat: boolean;
+  isHistoryLoading: boolean;
   onToggleCourse: (courseId: string) => void;
   onQuestion: (value: string) => void;
   onImageFiles: (files: FileList | null) => void;
@@ -1369,7 +1462,7 @@ function ChatView({
       <section className="chat-panel" aria-label="Conversation avec ArchiProf">
         <div className="chat-session-header"><div className="assistant-identity"><div className="assistant-avatar"><img src={assistantPortrait} alt="" /></div><div><b>ArchiProf</b><span>Assistant pédagogique · {project.name}</span></div><span className="online-status"><i /> Réponses avec sources</span></div></div>
         <div className="chat-messages">
-          <div className="date-divider"><span>Aujourd’hui</span></div>
+          <div className="date-divider"><span>Historique du projet</span></div>
           {chat.map((item) => item.role === "student" ? (
             <div className="message-row student-message" id={`message-${item.id}`} key={item.id}><div className="student-bubble">{item.text}{item.imageNames?.map((name) => <span className="student-image-attachment" key={name}><Paperclip size={12} />{name}</span>)}</div><span className="message-time">{item.time}</span></div>
           ) : (
@@ -1386,7 +1479,7 @@ function ChatView({
         <form className="chat-composer" onSubmit={onSubmit}>
           {imageFiles.length > 0 && <div className="chat-image-attachments" aria-label="Images jointes">{imageFiles.map((file, index) => <span key={`${file.name}-${index}`}><FileImage size={13} />{file.name}<button type="button" aria-label={`Retirer ${file.name}`} onClick={() => onRemoveImage(index)} disabled={isSubmitting}><X size={13} /></button></span>)}</div>}
           <textarea value={question} onChange={(event) => onQuestion(event.target.value)} placeholder="Pose une question sur ton projet ou tes cours…" rows={2} aria-label="Écrire une question" onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
-          <div className="composer-footer"><span aria-live="polite"><Sparkles size={14} /> {isLoadingThisChat ? "Recherche et préparation de la réponse…" : "Les réponses citent les sources disponibles"}</span><label className="icon-button composer-attach" title="Joindre une image" aria-label="Joindre une image"><Paperclip size={16} /><input type="file" accept="image/png,image/jpeg,image/webp" multiple disabled={isSubmitting} onChange={(event) => { onImageFiles(event.target.files); event.currentTarget.value = ""; }} /></label><button className="send-button" type="submit" disabled={(!question.trim() && !imageFiles.length) || isSubmitting} aria-label="Envoyer la question"><Send size={16} /></button></div>
+          <div className="composer-footer"><span aria-live="polite"><Sparkles size={14} /> {isHistoryLoading ? "Chargement de l’historique…" : isLoadingThisChat ? "Recherche et préparation de la réponse…" : "Les réponses citent les sources disponibles"}</span><label className="icon-button composer-attach" title="Joindre une image" aria-label="Joindre une image"><Paperclip size={16} /><input type="file" accept="image/png,image/jpeg,image/webp" multiple disabled={isSubmitting || isHistoryLoading} onChange={(event) => { onImageFiles(event.target.files); event.currentTarget.value = ""; }} /></label><button className="send-button" type="submit" disabled={(!question.trim() && !imageFiles.length) || isSubmitting || isHistoryLoading} aria-label="Envoyer la question"><Send size={16} /></button></div>
         </form>
         <p className="chat-disclaimer">ArchiProf accompagne ta réflexion, mais ne remplace pas les retours de ton enseignant.</p>
       </section>
@@ -1577,16 +1670,6 @@ function DocumentsView({ project, files, linkedCourses, search, onSearch, onFile
           <ProjectDocumentExtractedText document={previewDocument} />
         </section>
       </div>}
-    </section>
-  );
-}
-
-function ExercisesView({ answer, submitted, onAnswer, onSubmit }: { answer: string; submitted: boolean; onAnswer: (value: string) => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
-  return (
-    <section className="feature-page exercise-page">
-      <div className="feature-page-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> APPRENTISSAGE ACTIF</div><h2>Exercices &amp; correction</h2><p>Entraîne-toi à argumenter tes choix de conception.</p></div><span className="demo-label"><Sparkles size={14} /> Exemple de parcours</span></div>
-      <div className="exercise-layout"><article className="exercise-card"><div className="exercise-card-top"><span className="exercise-number">EXERCICE 01</span><span className="difficulty-pill">Niveau débutant</span></div><h3>Choisir un système porteur</h3><p className="exercise-prompt">Une salle commune de 7 mètres de large doit rester dégagée de poteaux au centre. Cite deux systèmes que tu pourrais étudier et explique brièvement ce que tu comparerais.</p><div className="exercise-objective"><BookOpen size={15} /><span>Objectif : relier portée, structure et usage</span></div><form className="exercise-answer" onSubmit={onSubmit}><label htmlFor="exercise-response">TA RÉPONSE</label><textarea id="exercise-response" rows={5} value={answer} onChange={(event) => { onAnswer(event.target.value); }} placeholder="Décris tes pistes et ton raisonnement…" /><div className="exercise-answer-footer"><span>{answer.length} caractères · réponse non enregistrée</span><button className="primary-button" type="submit">Voir la correction <ArrowRight size={15} /></button></div></form></article><aside className="exercise-aside"><div className="progress-card"><div className="context-card-heading"><span className="context-icon context-icon-sage"><GraduationCap size={16} /></span><span>TA PROGRESSION</span></div><div className="progress-empty"><span>—</span><p>Les exercices terminés apparaîtront ici.</p></div><div className="progress-track"><span style={{ width: "0%" }} /></div><small>0 exercice terminé</small></div><div className="teacher-note"><Sparkles size={16} /><p>La correction t’aide à raisonner. Elle ne remplace pas le retour de ton enseignant.</p></div></aside></div>
-      {submitted && <div className="correction-panel" role="status"><div className="correction-heading"><span className="context-icon context-icon-sage"><Check size={16} /></span><div><b>Correction guidée · exemple</b><small>Cette correction n’analyse pas ta réponse.</small></div></div><p>Compare tes pistes selon la portée libre, la hauteur structurelle nécessaire, le matériau, les appuis et l’impact sur l’espace. Tu peux aussi demander à ton enseignant quels critères priment pour l’exercice.</p><div className="answer-hint"><Sparkles size={14} /> Essaie de justifier une piste à partir de l’usage de la salle.</div></div>}
     </section>
   );
 }

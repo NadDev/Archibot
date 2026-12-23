@@ -27,7 +27,7 @@ Variables d'environnement minimales :
 | `SUPABASE_PUBLISHABLE_KEY` | Clé publishable du projet Supabase |
 | `ARCHIBOT_CORS_ORIGINS` | Origine HTTPS exacte du frontend Vercel, sans chemin |
 
-Ajouter les variables LLM côté serveur uniquement si la génération est activée : `ARCHIBOT_LLM_PROVIDER`, `ARCHIBOT_LLM_BASE_URL`, `ARCHIBOT_LLM_MODEL` et `ARCHIBOT_LLM_API_KEY`. Laisser le fournisseur désactivé si les clés ne sont pas prêtes.
+Pour que l'assistant réponde aussi aux questions générales sans document pertinent, activer la génération côté serveur avec `ARCHIBOT_LLM_PROVIDER=openai-compatible`, `ARCHIBOT_LLM_BASE_URL`, `ARCHIBOT_LLM_MODEL` et `ARCHIBOT_LLM_API_KEY`. Sans ces variables, l'assistant reste en mode recherche de passages uniquement. Pour analyser des images, ajouter `ARCHIBOT_LLM_VISION_ENABLED=true` dans Railway ; le modèle doit accepter les images via `image_url` et les sorties JSON Schema. La clé reste exclusivement dans Railway, jamais dans Vercel.
 
 Générer ensuite un domaine public Railway. Vérifier que `https://<domaine-api>/health` répond `{"status":"ok"}`.
 

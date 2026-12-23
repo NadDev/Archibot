@@ -73,6 +73,7 @@
 - Feature 4.1.1: Retrieval top-k avec filtres
 - Feature 4.1.2: Prompting anti-générique
 - Feature 4.1.3: Routage modèles (premium vs low-cost)
+- Feature 4.1.4: Sélecteur conversationnel des sources et de l'agent/modèle (Luna, Terra, modèle léger), avec configuration côté serveur et limites de coût — à cadrer avant implémentation
 
 ### Epic 4.2 - Provenance et format de réponse
 - Feature 4.2.1: Sortie structurée cours / règle générale / source locale
@@ -161,6 +162,17 @@ Les lots existants sont le decoupage produit. La sequence ci-dessous les rend ex
 - Produire le schema versionne cours / regle generale / source locale, citations vers les chunks et reponse prudente sans source.
 - Ajouter un jeu d'evaluation golden pour retrieval, citations, qualite et latence.
 - Sortie : un PDF importe peut justifier une reponse du LLM par des citations exactes ; les acces non autorises ne retournent aucun extrait.
+
+### Etude / POC differe - Corpus global de connaissances en architecture (point 8)
+- Statut : a reprendre plus tard ; aucune implementation du POC ne demarre avant validation explicite de son perimetre.
+- Intention : fournir a l'agent un corpus RAG partage, independant des utilisateurs et des projets, en complement des cours et documents propres aux projets.
+- Question de valeur deja identifiee : le LLM connait deja des notions generales d'architecture. Le corpus ne vaut le cout que s'il apporte des informations internes, choisies, fiables ou a jour que le modele ne peut pas garantir seul ; des informations redondantes, contradictoires ou perimees risquent de nuire.
+- Questions a trancher : quelles sources ont une valeur distinctive et des droits d'utilisation clairs ; qui peut ajouter, corriger ou retirer leur contenu ; comment gerer versions, dates de validite, conflits et priorite par rapport aux cours/projets ; quel niveau de gouvernance ou d'interface d'administration est necessaire.
+- Hypothese de cout : le corpus complet n'est pas injecte au modele. Le RAG ne transmet que quelques extraits pertinents avec un plafond de contexte ; mesurer les tokens supplementaires et le cout par reponse, ainsi que l'indexation/embeddings, la latence et la maintenance.
+- POC envisage : comparer avec le meme modele et un jeu de questions de reference les reponses sans corpus et avec corpus ; noter justesse, pertinence, couverture, qualite des citations et hallucinations ; mesurer tokens, cout et latence. Inclure un test E2E ingestion -> retrieval -> generation -> citations.
+- Livrables attendus : corpus pilote constitue de sources reutilisables, harness et tests E2E, tableau comparatif chiffre et recommandation poursuivre/abandonner. Eviter de construire une interface admin avant d'avoir valide la valeur du corpus.
+- Estimation preliminaire : 1-2 jours si les sources sont disponibles et le fournisseur deja configure ; 2-4 jours si selection des sources, integration E2E et repetitions de mesure sont a faire. A confirmer au redemarrage.
+- Point de depart technique existant : `backend/sql/chunks.sql` contient deja une structure de corpus global (`architecture_knowledge_chunks`) ; cette amorce ne prouve pas l'utilite produit et doit etre auditee avant reutilisation.
 
 ### Etape E - Parcours pedagogiques (Lot 5)
 - Revisions et syntheses depuis les cours generaux, meme sans projet actif.
