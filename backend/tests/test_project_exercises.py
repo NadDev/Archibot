@@ -64,7 +64,7 @@ def test_generate_project_exercise_uses_only_project_documents_and_valid_citatio
     captured_topic = ""
 
     class FakeGenerator:
-        def generate_project_exercise(self, context, focus, sources, topic=""):
+        def generate_project_exercise(self, context, focus, sources, topic="", source_question=""):
             nonlocal captured_focus, captured_topic
             captured_focus = focus
             captured_topic = topic
@@ -99,19 +99,106 @@ def test_generate_project_exercise_uses_only_project_documents_and_valid_citatio
     assert body["citations"][0]["page_number"] == 3
 
 
-def test_generate_project_exercise_requires_extracted_project_documents(exercise_client) -> None:
+def test_generate_project_exercise_uses_project_context_when_no_documents_are_extracted(exercise_client) -> None:
     _memory_chunk_stores[USER_ID] = InMemoryChunkStore(
         [_chunk(SourceType.COURSE, PROJECT_ID, "course-1", "Cours sur les cours plantées.")],
         default_owner_id=USER_ID,
     )
+
+    captured_sources: list[RetrievedChunk] = []
+
+    class FakeGenerator:
+        def generate_project_exercise(self, context, focus, sources, topic="", source_question=""):
+            captured_sources.extend(sources)
+            return GeneratedProjectExercise(
+                title="Développer une idée de projet",
+                prompt="Comment organiser les espaces pour répondre aux usages du projet ?",
+                objective="Relier les besoins aux décisions de conception.",
+                difficulty="débutant",
+                criteria=["Décrire un besoin", "Justifier une proposition"],
+                citation_refs=[],
+            )
+
+    app.dependency_overrides[get_project_exercise_generator] = lambda: FakeGenerator()
 
     response = exercise_client.post(
         f"/v1/projects/{PROJECT_ID}/exercises/generate",
         json={"project_context": _project_context(), "focus": "Programme et usages"},
     )
 
-    assert response.status_code == 409
-    assert "document de projet extrait" in response.json()["detail"]
+    assert response.status_code == 200
+    assert captured_sources == []
+    assert response.json()["citations"] == []
+
+
+def test_generate_document_mode_uses_only_the_selected_document(exercise_client) -> None:
+    second_document_id = "project-document-2"
+    _memory_chunk_stores[USER_ID] = InMemoryChunkStore(
+        [
+            _chunk(SourceType.PROJECT_DOCUMENT, PROJECT_ID, DOCUMENT_ID, "Le projet prévoit une cour centrale plantée.", 3),
+            _chunk(SourceType.PROJECT_DOCUMENT, PROJECT_ID, second_document_id, "Le projet prévoit une structure en bois.", 5),
+        ],
+        default_owner_id=USER_ID,
+    )
+    captured_sources: list[RetrievedChunk] = []
+
+    class FakeGenerator:
+        def generate_project_exercise(self, context, focus, sources, topic="", source_question=""):
+            captured_sources.extend(sources)
+            return GeneratedProjectExercise(
+                title="Étudier la structure bois",
+                prompt="Comment la structure en bois peut-elle organiser les espaces du projet ?",
+                objective="Relier une stratégie structurelle aux usages.",
+                difficulty="intermédiaire",
+                criteria=["Décrire le principe", "Relier structure et espace"],
+                citation_refs=["S1"],
+            )
+
+    app.dependency_overrides[get_project_exercise_generator] = lambda: FakeGenerator()
+    response = exercise_client.post(
+        f"/v1/projects/{PROJECT_ID}/exercises/generate",
+        json={
+            "project_context": _project_context(),
+            "source_mode": "document",
+            "document_id": second_document_id,
+        },
+    )
+
+    assert response.status_code == 200
+    assert [source.metadata.source_id for source in captured_sources] == [second_document_id]
+    assert response.json()["citations"][0]["source_id"] == second_document_id
+
+
+def test_question_mode_passes_selected_question_without_document_sources(exercise_client) -> None:
+    _memory_chunk_stores[USER_ID] = InMemoryChunkStore([], default_owner_id=USER_ID)
+    captured_question = ""
+
+    class FakeGenerator:
+        def generate_project_exercise(self, context, focus, sources, topic="", source_question=""):
+            nonlocal captured_question
+            captured_question = source_question
+            return GeneratedProjectExercise(
+                title="Transformer une question en exercice",
+                prompt="Comment répondre aux besoins associés à la question de départ ?",
+                objective="Structurer une réponse argumentée.",
+                difficulty="débutant",
+                criteria=["Reformuler le besoin", "Justifier une piste"],
+                citation_refs=[],
+            )
+
+    app.dependency_overrides[get_project_exercise_generator] = lambda: FakeGenerator()
+    response = exercise_client.post(
+        f"/v1/projects/{PROJECT_ID}/exercises/generate",
+        json={
+            "project_context": _project_context(),
+            "source_mode": "question",
+            "source_question": "Comment organiser les circulations de la maison ?",
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured_question == "Comment organiser les circulations de la maison ?"
+    assert response.json()["citations"] == []
 
 
 def test_correct_project_exercise_uses_project_documents(exercise_client) -> None:
@@ -138,6 +225,8 @@ def test_correct_project_exercise_uses_project_documents(exercise_client) -> Non
             "exercise_prompt": "Comment la cour plantée peut-elle organiser les usages du projet ?",
             "criteria": ["Justifier un usage", "Relier cet usage au document"],
             "student_answer": "La cour est un lieu de rencontre pour les habitants.",
+            "source_mode": "document",
+            "document_id": DOCUMENT_ID,
         },
     )
 
@@ -147,6 +236,37 @@ def test_correct_project_exercise_uses_project_documents(exercise_client) -> Non
     assert [source.metadata.source_id for source in captured_sources] == [DOCUMENT_ID]
     assert body["strengths"] == ["Tu identifies un usage partagé."]
     assert body["citations"][0]["source_id"] == DOCUMENT_ID
+
+
+def test_correct_project_exercise_works_without_extracted_documents(exercise_client) -> None:
+    _memory_chunk_stores[USER_ID] = InMemoryChunkStore([], default_owner_id=USER_ID)
+    captured_sources: list[RetrievedChunk] = []
+
+    class FakeGenerator:
+        def correct_project_exercise(self, context, prompt, criteria, answer, sources):
+            captured_sources.extend(sources)
+            return GeneratedProjectExerciseCorrection(
+                feedback="Ta réponse propose une piste et la relie correctement au contexte annoncé.",
+                strengths=["Tu pars du besoin formulé."],
+                next_steps=["Décris une conséquence concrète de ton choix."],
+                citation_refs=[],
+            )
+
+    app.dependency_overrides[get_project_exercise_generator] = lambda: FakeGenerator()
+    response = exercise_client.post(
+        f"/v1/projects/{PROJECT_ID}/exercises/correction",
+        json={
+            "project_context": _project_context(),
+            "exercise_prompt": "Comment organiser les espaces pour répondre aux usages du projet ?",
+            "criteria": ["Décrire un besoin", "Justifier une proposition"],
+            "student_answer": "Je place les espaces communs autour de la cour.",
+            "source_mode": "project",
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured_sources == []
+    assert response.json()["citations"] == []
 
 
 def test_structured_generator_sends_project_sources_and_parses_both_responses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,6 +324,7 @@ def test_structured_generator_sends_project_sources_and_parses_both_responses(mo
         "Programme et usages",
         [source],
         topic="Concevoir sur un terrain en pente",
+        source_question="Comment la cour est-elle utilisée ?",
     )
     correction = generator.correct_project_exercise(
         "Projet: maison des associations",
@@ -218,4 +339,5 @@ def test_structured_generator_sends_project_sources_and_parses_both_responses(mo
     assert captured_payloads[0]["response_format"]["json_schema"]["name"] == "archiprof_project_exercise"
     assert "source_id=project-document-1" in captured_payloads[0]["messages"][1]["content"]
     assert "Concevoir sur un terrain en pente" in captured_payloads[0]["messages"][1]["content"]
+    assert "Comment la cour est-elle utilisée ?" in captured_payloads[0]["messages"][1]["content"]
     assert "La cour est un lieu de rencontre." in captured_payloads[1]["messages"][1]["content"]

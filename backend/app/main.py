@@ -367,6 +367,7 @@ def _retrieve_project_document_chunks(
     project_id: str,
     question: str,
     user: AuthenticatedUser,
+    document_id: str | None = None,
 ) -> list[RetrievedChunk]:
     query = RetrievalQuery(question=question, project_id=project_id, top_k=20, min_score=0.0)
     store = _chunk_store_for(user)
@@ -376,6 +377,7 @@ def _retrieve_project_document_chunks(
         if chunk[1].source_type == SourceType.PROJECT_DOCUMENT
         and chunk[1].project_id == project_id
         and chunk[1].visibility == ChunkVisibility.PRIVATE
+        and (document_id is None or chunk[1].source_id == document_id)
     ]
     return retrieve_chunks(query=query, chunks=project_documents)[:10]
 
@@ -407,15 +409,21 @@ def generate_project_exercise(
 ) -> ProjectExerciseGenerateResponse:
     context_text = _project_context_text(request.project_context)
     topic = request.topic.strip()
+    source_question = request.source_question.strip()
+    if request.source_mode == "document" and not request.document_id:
+        raise HTTPException(status_code=422, detail="Choisis un document extrait pour cet exercice.")
+    if request.source_mode == "question" and len(source_question) < 3:
+        raise HTTPException(status_code=422, detail="Choisis ou écris une question de départ.")
     sources = _retrieve_project_document_chunks(
         project_id,
-        f"{context_text}\nObjectif: {request.focus}\nSujet: {topic}",
+        f"{context_text}\nObjectif: {request.focus}\nSujet: {topic}\nQuestion: {source_question}",
         user,
+        document_id=request.document_id if request.source_mode == "document" else None,
     )
-    if not sources:
+    if request.source_mode == "document" and not sources:
         raise HTTPException(
             status_code=409,
-            detail="Aucun document de projet extrait n'est disponible pour créer un exercice.",
+            detail="Le document choisi n'a pas encore de texte extrait. Lance son extraction dans Documents.",
         )
     if generator is None:
         raise HTTPException(status_code=503, detail="La génération des exercices n'est pas activée.")
@@ -425,11 +433,12 @@ def generate_project_exercise(
             request.focus,
             sources,
             topic=topic,
+            source_question=source_question,
         )
     except GenerationError as exc:
         raise HTTPException(status_code=502, detail="L'agent n'a pas pu créer l'exercice.") from exc
     citations = _exercise_citations(generated.citation_refs, sources)
-    if not citations:
+    if sources and not citations:
         raise HTTPException(status_code=502, detail="L'exercice généré ne cite aucun document du projet.")
     return ProjectExerciseGenerateResponse(
         project_id=project_id,
@@ -453,15 +462,19 @@ def correct_project_exercise(
     generator: OpenAICompatibleAnswerGenerator | None = Depends(get_project_exercise_generator),
 ) -> ProjectExerciseCorrectionResponse:
     context_text = _project_context_text(request.project_context)
+    source_question = request.source_question.strip()
+    if request.source_mode == "document" and not request.document_id:
+        raise HTTPException(status_code=422, detail="Le document de l'exercice est manquant.")
     sources = _retrieve_project_document_chunks(
         project_id,
-        f"{request.exercise_prompt}\n{' '.join(request.criteria)}",
+        f"{source_question}\n{request.exercise_prompt}\n{' '.join(request.criteria)}",
         user,
+        document_id=request.document_id if request.source_mode == "document" else None,
     )
-    if not sources:
+    if request.source_mode == "document" and not sources:
         raise HTTPException(
             status_code=409,
-            detail="Les documents du projet ne sont plus disponibles pour corriger cet exercice.",
+            detail="Le document de l'exercice n'est plus disponible pour corriger la réponse.",
         )
     if generator is None:
         raise HTTPException(status_code=503, detail="La génération des exercices n'est pas activée.")

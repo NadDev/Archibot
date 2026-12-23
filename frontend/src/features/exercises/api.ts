@@ -18,6 +18,17 @@ export type ProjectExerciseCorrection = {
   citations: AssistantCitation[];
 };
 
+export type ProjectExerciseSource = {
+  sourceMode: "project" | "document" | "question";
+  documentId: string | null;
+  sourceQuestion: string;
+};
+
+export type ProjectExerciseOptions = ProjectExerciseSource & {
+  focus: string;
+  topic: string;
+};
+
 async function readApiError(response: Response): Promise<Error> {
   const body = await response.json().catch(() => null) as { detail?: unknown } | null;
   return new Error(typeof body?.detail === "string" ? body.detail : `Erreur API (${response.status}).`);
@@ -26,13 +37,19 @@ async function readApiError(response: Response): Promise<Error> {
 export async function generateProjectExercise(
   projectId: string,
   projectContext: AssistantProjectContext,
-  focus: string,
-  topic: string,
+  options: ProjectExerciseOptions,
 ): Promise<ProjectExercise> {
   const response = await apiFetch(`v1/projects/${encodeURIComponent(projectId)}/exercises/generate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ project_context: projectContext, focus, topic }),
+    body: JSON.stringify({
+      project_context: projectContext,
+      focus: options.focus,
+      topic: options.topic,
+      source_mode: options.sourceMode,
+      document_id: options.documentId,
+      source_question: options.sourceQuestion,
+    }),
     signal: AbortSignal.timeout(90_000),
   });
   if (!response.ok) throw await readApiError(response);
@@ -44,6 +61,7 @@ export async function correctProjectExercise(
   projectContext: AssistantProjectContext,
   exercise: Pick<ProjectExercise, "prompt" | "criteria">,
   studentAnswer: string,
+  source: ProjectExerciseSource,
 ): Promise<ProjectExerciseCorrection> {
   const response = await apiFetch(`v1/projects/${encodeURIComponent(projectId)}/exercises/correction`, {
     method: "POST",
@@ -53,6 +71,9 @@ export async function correctProjectExercise(
       exercise_prompt: exercise.prompt,
       criteria: exercise.criteria,
       student_answer: studentAnswer,
+      source_mode: source.sourceMode,
+      document_id: source.documentId,
+      source_question: source.sourceQuestion,
     }),
     signal: AbortSignal.timeout(90_000),
   });

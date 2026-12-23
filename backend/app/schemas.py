@@ -92,6 +92,9 @@ class ProjectExerciseGenerateRequest(BaseModel):
     project_context: ProjectContext
     focus: str = Field(default="un enjeu du projet", min_length=3, max_length=200)
     topic: str = Field(default="", max_length=300)
+    source_mode: Literal["project", "document", "question"] = "project"
+    document_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    source_question: str = Field(default="", max_length=2000)
 
 
 class ProjectExerciseGenerateResponse(BaseModel):
@@ -109,6 +112,9 @@ class ProjectExerciseCorrectionRequest(BaseModel):
     exercise_prompt: str = Field(min_length=20, max_length=1200)
     criteria: List[str] = Field(min_length=2, max_length=5)
     student_answer: str = Field(min_length=1, max_length=4000)
+    source_mode: Literal["project", "document", "question"] = "project"
+    document_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    source_question: str = Field(default="", max_length=2000)
 
 
 class ProjectExerciseCorrectionResponse(BaseModel):
