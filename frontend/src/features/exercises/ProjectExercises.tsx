@@ -81,6 +81,12 @@ export default function ProjectExercises({ project, documents, questions, onShow
     setError("");
   }
 
+  function changeSourceMode(mode: ExerciseSourceMode) {
+    setSourceMode(mode);
+    setTopic("");
+    clearExercise();
+  }
+
   async function createExercise() {
     setGenerating(true);
     setError("");
@@ -140,9 +146,9 @@ export default function ProjectExercises({ project, documents, questions, onShow
           <div className="exercise-source-control">
             <span className="exercise-focus">BASE DE L’EXERCICE</span>
             <div className="exercise-source-modes" role="group" aria-label="Base de l’exercice">
-              <button className="exercise-source-mode" type="button" aria-pressed={sourceMode === "project"} disabled={generating || correcting} onClick={() => { setSourceMode("project"); clearExercise(); }}><FolderKanban size={16} /><span>Tout le projet</span></button>
-              <button className="exercise-source-mode" type="button" aria-pressed={sourceMode === "document"} disabled={generating || correcting} onClick={() => { setSourceMode("document"); clearExercise(); }}><FileText size={16} /><span>Un document</span></button>
-              <button className="exercise-source-mode" type="button" aria-pressed={sourceMode === "question"} disabled={generating || correcting} onClick={() => { setSourceMode("question"); clearExercise(); }}><MessageSquareText size={16} /><span>Une question</span></button>
+              <button className="exercise-source-mode" type="button" aria-pressed={sourceMode === "project"} disabled={generating || correcting} onClick={() => changeSourceMode("project")}><FolderKanban size={16} /><span>Tout le projet</span></button>
+              <button className="exercise-source-mode" type="button" aria-pressed={sourceMode === "document"} disabled={generating || correcting} onClick={() => changeSourceMode("document")}><FileText size={16} /><span>Un document</span></button>
+              <button className="exercise-source-mode" type="button" aria-pressed={sourceMode === "question"} disabled={generating || correcting} onClick={() => changeSourceMode("question")}><MessageSquareText size={16} /><span>Une question</span></button>
             </div>
           </div>
           {sourceMode === "document" && <div className="exercise-source-panel">
@@ -167,13 +173,13 @@ export default function ProjectExercises({ project, documents, questions, onShow
               {exerciseTypes.map((option) => <option key={option}>{option}</option>)}
             </select>
           </div>
-          <div className="exercise-topic-field">
+          {sourceMode !== "question" && <div className="exercise-topic-field">
             <label className="exercise-focus" htmlFor="exercise-topic">PRÉCISION <span>(FACULTATIF)</span></label>
             <input id="exercise-topic" type="text" maxLength={300} value={topic} onChange={(event) => { setTopic(event.target.value); clearExercise(); }} placeholder="Ex. concevoir sur un terrain en pente" disabled={generating || correcting} />
-          </div>
+          </div>}
           <button className="primary-button" type="button" onClick={() => void createExercise()} disabled={!canGenerate || !hasRequiredQuestion || generating || correcting}>
             {generating ? <RefreshCw size={15} className="spinning-icon" /> : <Sparkles size={15} />}
-            {generating ? "Préparation…" : sourceMode === "document" && !selectedDocument ? "Choisir un document extrait" : sourceMode === "question" && !hasRequiredQuestion ? "Choisir ou écrire une question" : exercise ? "Générer un autre exercice" : "Générer un exercice"}
+            {generating ? "Préparation…" : sourceMode === "document" && !selectedDocument ? "Choisir un document extrait" : sourceMode === "question" && !hasRequiredQuestion ? "Choisir ou écrire une question" : sourceMode === "question" ? exercise ? "Soumettre une autre question" : "Soumettre la question" : exercise ? "Générer un autre exercice" : "Générer un exercice"}
           </button>
 
           {error && <div className="file-notice exercise-error" role="alert"><span>{error}</span><button className="context-link" type="button" onClick={onShowDocuments}>Vérifier les documents <ArrowRight size={14} /></button></div>}
