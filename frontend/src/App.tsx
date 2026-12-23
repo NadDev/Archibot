@@ -375,8 +375,18 @@ function WorkspaceApp({ displayName, greetingName, userEmail, userId, onSignOut 
           imageNames: item.image_names,
           ...(item.answer ? { answer: item.answer } : {}),
         }));
-        setChatByProject((items) => ({ ...items, [projectId]: restoredMessages }));
-        if (activeProjectIdRef.current === projectId) setChat(restoredMessages);
+        const restoredById = new Map(restoredMessages.map((item) => [item.messageId, item]));
+        const cachedIds = new Set<string>();
+        const cachedOrder = (chatByProject[projectId] ?? []).flatMap((item) => {
+          const messageId = item.messageId;
+          const restored = messageId ? restoredById.get(messageId) : undefined;
+          if (!messageId || !restored || cachedIds.has(messageId)) return [];
+          cachedIds.add(messageId);
+          return [restored];
+        });
+        const conversation = cachedOrder.length === restoredMessages.length ? cachedOrder : restoredMessages;
+        setChatByProject((items) => ({ ...items, [projectId]: conversation }));
+        if (activeProjectIdRef.current === projectId) setChat(conversation);
       } catch (error) {
         if (isCurrent) showToast(getTableSetupMessage(error, "l’historique des conversations", "project_chat_messages.sql"));
       } finally {
