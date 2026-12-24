@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import unicodedata
 from datetime import UTC, datetime
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -389,6 +391,17 @@ def _project_context_text(context: ProjectContext) -> str:
     )
 
 
+def _is_social_greeting(question: str) -> bool:
+    normalized = unicodedata.normalize("NFKD", question.lower())
+    normalized = "".join(character for character in normalized if not unicodedata.combining(character))
+    normalized = " ".join(re.sub(r"[^\w\s]", " ", normalized).split())
+    return re.fullmatch(
+        r"(?:yo|salut|bonjour|bonsoir|coucou|hello|hey|hi)(?: (?:ca va|comment ca va|comment vas tu|comment allez vous))?"
+        r"|(?:ca va|comment ca va|comment vas tu|comment allez vous)",
+        normalized,
+    ) is not None
+
+
 def _exercise_citations(refs: list[str], sources: list[RetrievedChunk]) -> list[Citation]:
     citation_by_ref = {
         f"S{index}": _citation_for(source)
@@ -414,6 +427,11 @@ def generate_project_exercise(
         raise HTTPException(status_code=422, detail="Choisis un document extrait pour cet exercice.")
     if request.source_mode == "question" and len(source_question) < 3:
         raise HTTPException(status_code=422, detail="Choisis ou écris une question de départ.")
+    if request.source_mode == "question" and _is_social_greeting(source_question):
+        raise HTTPException(
+            status_code=422,
+            detail="Cette question ne permet pas de créer un exercice d’architecture. Pose une question sur ton projet, ses usages ou un choix de conception.",
+        )
     sources = _retrieve_project_document_chunks(
         project_id,
         f"{context_text}\nObjectif: {request.focus}\nSujet: {topic}\nQuestion: {source_question}",

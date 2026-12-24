@@ -201,6 +201,25 @@ def test_question_mode_passes_selected_question_without_document_sources(exercis
     assert response.json()["citations"] == []
 
 
+def test_question_mode_rejects_social_greetings_before_generation(exercise_client) -> None:
+    class FakeGenerator:
+        def generate_project_exercise(self, *args, **kwargs):
+            raise AssertionError("A social greeting must not be sent to the exercise generator.")
+
+    app.dependency_overrides[get_project_exercise_generator] = lambda: FakeGenerator()
+    response = exercise_client.post(
+        f"/v1/projects/{PROJECT_ID}/exercises/generate",
+        json={
+            "project_context": _project_context(),
+            "source_mode": "question",
+            "source_question": "yo ça va ?",
+        },
+    )
+
+    assert response.status_code == 422
+    assert "Pose une question sur ton projet" in response.json()["detail"]
+
+
 def test_correct_project_exercise_uses_project_documents(exercise_client) -> None:
     captured_sources: list[RetrievedChunk] = []
     captured_answer = ""
@@ -341,6 +360,8 @@ def test_structured_generator_sends_project_sources_and_parses_both_responses(mo
     assert captured_payloads[0]["response_format"]["json_schema"]["schema"]["properties"]["citation_refs"]["items"]["enum"] == ["S1"]
     assert captured_payloads[1]["response_format"]["json_schema"]["schema"]["properties"]["citation_refs"]["minItems"] == 1
     assert captured_payloads[1]["response_format"]["json_schema"]["schema"]["properties"]["citation_refs"]["items"]["enum"] == ["S1"]
+    assert "La question de départ est le sujet obligatoire et prioritaire." in captured_payloads[0]["messages"][0]["content"]
+    assert "Le type d'exercice détermine la méthode, jamais le sujet." in captured_payloads[0]["messages"][0]["content"]
     assert "source_id=project-document-1" in captured_payloads[0]["messages"][1]["content"]
     assert "Concevoir sur un terrain en pente" in captured_payloads[0]["messages"][1]["content"]
     assert "Comment la cour est-elle utilisée ?" in captured_payloads[0]["messages"][1]["content"]

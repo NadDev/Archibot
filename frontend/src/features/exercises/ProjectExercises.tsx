@@ -182,7 +182,7 @@ export default function ProjectExercises({ project, documents, questions, onShow
             {generating ? "Préparation…" : sourceMode === "document" && !selectedDocument ? "Choisir un document extrait" : sourceMode === "question" && !hasRequiredQuestion ? "Choisir ou écrire une question" : sourceMode === "question" ? exercise ? "Soumettre une autre question" : "Soumettre la question" : exercise ? "Générer un autre exercice" : "Générer un exercice"}
           </button>
 
-          {error && <div className="file-notice exercise-error" role="alert"><span>{error}</span><button className="context-link" type="button" onClick={onShowDocuments}>Vérifier les documents <ArrowRight size={14} /></button></div>}
+          {error && <div className="file-notice exercise-error" role="alert"><span>{error}</span>{sourceMode !== "question" && <button className="context-link" type="button" onClick={onShowDocuments}>Vérifier les documents <ArrowRight size={14} /></button>}</div>}
           {!extractedDocuments.length && sourceMode !== "document" && <div className="file-notice exercise-source-guide" role="status">
             <span className="notice-icon"><FileText size={16} /></span>
             <span className="exercise-source-guide-copy"><b>Aucun texte extrait</b>Tu peux quand même générer depuis le contexte du projet ou une question. Pour obtenir des citations, lance l’extraction d’un document.</span>
