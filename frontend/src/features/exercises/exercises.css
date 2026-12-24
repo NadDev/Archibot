@@ -4,6 +4,13 @@
   min-width: 0;
 }
 
+.exercise-main {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  min-width: 0;
+}
+
 .exercise-source-control,
 .exercise-source-panel,
 .exercise-type-field {

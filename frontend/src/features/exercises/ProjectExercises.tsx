@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { ArrowRight, BookOpen, Check, FileText, FolderKanban, MessageSquareText, RefreshCw, Sparkles } from "lucide-react";
 
 import type { AssistantCitation, AssistantProjectContext } from "../assistant/api";
@@ -51,6 +51,7 @@ export default function ProjectExercises({ project, documents, questions, onShow
   const [selectedDocumentId, setSelectedDocumentId] = useState("");
   const [selectedQuestionId, setSelectedQuestionId] = useState("custom");
   const [customQuestion, setCustomQuestion] = useState("");
+  const questionInputRef = useRef<HTMLTextAreaElement>(null);
   const [topic, setTopic] = useState("");
   const [exercise, setExercise] = useState<ProjectExercise | null>(null);
   const [generatedSource, setGeneratedSource] = useState<ProjectExerciseSource | null>(null);
@@ -85,6 +86,13 @@ export default function ProjectExercises({ project, documents, questions, onShow
     setSourceMode(mode);
     setTopic("");
     clearExercise();
+  }
+
+  function startAnotherQuestion() {
+    setSelectedQuestionId("custom");
+    setCustomQuestion("");
+    clearExercise();
+    requestAnimationFrame(() => questionInputRef.current?.focus());
   }
 
   async function createExercise() {
@@ -142,6 +150,7 @@ export default function ProjectExercises({ project, documents, questions, onShow
       </div>
 
       <div className="exercise-layout">
+        <div className="exercise-main">
         <article className="exercise-card">
           <div className="exercise-source-control">
             <span className="exercise-focus">BASE DE L’EXERCICE</span>
@@ -165,7 +174,7 @@ export default function ProjectExercises({ project, documents, questions, onShow
               <option value="custom">Écrire une question…</option>
               {questions.map((question) => <option value={question.id} key={question.id}>{question.text}</option>)}
             </select>}
-            {selectedQuestion ? <blockquote className="exercise-question-preview">{selectedQuestion.text}</blockquote> : <textarea id={questions.length ? undefined : "exercise-question-choice"} className="exercise-question-input" rows={3} maxLength={2000} value={customQuestion} onChange={(event) => { setCustomQuestion(event.target.value); clearExercise(); }} placeholder="Ex. Comment organiser les circulations dans ce projet ?" disabled={generating || correcting} />}
+            {selectedQuestion ? <blockquote className="exercise-question-preview">{selectedQuestion.text}</blockquote> : <textarea ref={questionInputRef} id={questions.length ? undefined : "exercise-question-choice"} className="exercise-question-input" rows={3} maxLength={2000} value={customQuestion} onChange={(event) => { setCustomQuestion(event.target.value); clearExercise(); }} placeholder="Ex. Comment organiser les circulations dans ce projet ?" disabled={generating || correcting} />}
           </div>}
           <div className="exercise-card-top exercise-type-field">
             <label className="exercise-focus" htmlFor="exercise-focus">TYPE D’EXERCICE</label>
@@ -177,9 +186,9 @@ export default function ProjectExercises({ project, documents, questions, onShow
             <label className="exercise-focus" htmlFor="exercise-topic">PRÉCISION <span>(FACULTATIF)</span></label>
             <input id="exercise-topic" type="text" maxLength={300} value={topic} onChange={(event) => { setTopic(event.target.value); clearExercise(); }} placeholder="Ex. concevoir sur un terrain en pente" disabled={generating || correcting} />
           </div>}
-          <button className="primary-button" type="button" onClick={() => void createExercise()} disabled={!canGenerate || !hasRequiredQuestion || generating || correcting}>
+          <button className="primary-button" type="button" onClick={() => sourceMode === "question" && exercise ? startAnotherQuestion() : void createExercise()} disabled={!canGenerate || !hasRequiredQuestion || generating || correcting}>
             {generating ? <RefreshCw size={15} className="spinning-icon" /> : <Sparkles size={15} />}
-            {generating ? "Préparation…" : sourceMode === "document" && !selectedDocument ? "Choisir un document extrait" : sourceMode === "question" && !hasRequiredQuestion ? "Choisir ou écrire une question" : sourceMode === "question" ? exercise ? "Soumettre une autre question" : "Soumettre la question" : exercise ? "Générer un autre exercice" : "Générer un exercice"}
+            {generating ? "Préparation…" : sourceMode === "document" && !selectedDocument ? "Choisir un document extrait" : sourceMode === "question" && !hasRequiredQuestion ? "Choisir ou écrire une question" : sourceMode === "question" ? exercise ? "Nouvelle question" : "Soumettre la question" : exercise ? "Générer un autre exercice" : "Générer un exercice"}
           </button>
 
           {error && <div className="file-notice exercise-error" role="alert"><span>{error}</span>{sourceMode !== "question" && <button className="context-link" type="button" onClick={onShowDocuments}>Vérifier les documents <ArrowRight size={14} /></button>}</div>}
@@ -211,6 +220,14 @@ export default function ProjectExercises({ project, documents, questions, onShow
             </div>
           </>}
         </article>
+        {correction && <div className="correction-panel" role="status">
+          <div className="correction-heading"><span className="context-icon context-icon-sage"><Check size={16} /></span><div><b>Retour sur ta réponse</b><small>Fondé sur les critères de l’exercice et les documents du projet.</small></div></div>
+          <p>{correction.feedback}</p>
+          {correction.strengths.length > 0 && <div className="exercise-feedback-list"><b>Points solides</b><ul>{correction.strengths.map((item) => <li key={item}>{item}</li>)}</ul></div>}
+          {correction.next_steps.length > 0 && <div className="exercise-feedback-list"><b>Pour aller plus loin</b><ul>{correction.next_steps.map((item) => <li key={item}>{item}</li>)}</ul></div>}
+          <ProjectCitations citations={correction.citations} documents={documents} />
+        </div>}
+        </div>
         <aside className="exercise-aside">
           <div className="progress-card">
             <div className="context-card-heading"><span className="context-icon context-icon-sage"><BookOpen size={16} /></span><span>CONTEXTE UTILISÉ</span></div>
@@ -226,14 +243,6 @@ export default function ProjectExercises({ project, documents, questions, onShow
           <div className="teacher-note"><Sparkles size={16} /><p>Les citations montrent les passages utilisés. La correction accompagne ton raisonnement sans remplacer le retour de ton enseignant.</p></div>
         </aside>
       </div>
-
-      {correction && <div className="correction-panel" role="status">
-        <div className="correction-heading"><span className="context-icon context-icon-sage"><Check size={16} /></span><div><b>Retour sur ta réponse</b><small>Fondé sur les critères de l’exercice et les documents du projet.</small></div></div>
-        <p>{correction.feedback}</p>
-        {correction.strengths.length > 0 && <div className="exercise-feedback-list"><b>Points solides</b><ul>{correction.strengths.map((item) => <li key={item}>{item}</li>)}</ul></div>}
-        {correction.next_steps.length > 0 && <div className="exercise-feedback-list"><b>Pour aller plus loin</b><ul>{correction.next_steps.map((item) => <li key={item}>{item}</li>)}</ul></div>}
-        <ProjectCitations citations={correction.citations} documents={documents} />
-      </div>}
     </section>
   );
 }
