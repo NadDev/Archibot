@@ -1248,7 +1248,7 @@ function ProjectsHome({
         <div className="eyebrow"><span className="eyebrow-line" /> TON ESPACE DE TRAVAIL</div>
         <div className="home-heading-row">
           <div><h1>{greetingName ? <>Bonjour {greetingName}</> : "Mon espace de travail"}<span className="hello-period">.</span></h1><p>Reprends là où tu en étais, ou ouvre un nouvel atelier.</p></div>
-          <div className="home-actions"><button className="primary-button create-project-button" type="button" onClick={onCreate}><Plus size={18} /> Nouveau projet</button><button className="secondary-button" type="button" onClick={onOpenCourses}><BookOpen size={17} /> Cours généraux</button></div>
+          <div className="home-actions"><button className="primary-button create-project-button" type="button" onClick={onCreate}><Plus size={18} /> Nouveau projet</button><button className="secondary-button" type="button" onClick={() => onOpenCourses()}><BookOpen size={17} /> Cours généraux</button></div>
         </div>
         <div className="home-meta-row"><span><FolderKanban size={16} /> {loading ? "…" : projects.length} projets</span><span className="meta-divider" /><span><Clock3 size={16} /> Tes espaces restent séparés</span></div>
       </div>
