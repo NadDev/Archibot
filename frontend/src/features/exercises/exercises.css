@@ -75,6 +75,31 @@
   min-width: 0;
 }
 
+.exercise-documents-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  color: #4d524a;
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.exercise-documents-toggle input {
+  flex: 0 0 auto;
+  margin: 2px 0 0;
+  accent-color: #64816f;
+}
+
+.exercise-documents-toggle span {
+  display: grid;
+  gap: 2px;
+}
+
+.exercise-documents-toggle small {
+  color: #77796f;
+}
+
 .exercise-question-preview {
   margin: 0;
   padding: 11px 13px;

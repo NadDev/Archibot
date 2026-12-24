@@ -22,6 +22,7 @@ export type ProjectExerciseSource = {
   sourceMode: "project" | "document" | "question";
   documentId: string | null;
   sourceQuestion: string;
+  includeDocuments: boolean;
 };
 
 export type ProjectExerciseOptions = ProjectExerciseSource & {
@@ -48,6 +49,7 @@ export async function generateProjectExercise(
       topic: options.topic,
       source_mode: options.sourceMode,
       document_id: options.documentId,
+        include_documents: options.includeDocuments,
       source_question: options.sourceQuestion,
     }),
     signal: AbortSignal.timeout(90_000),
@@ -73,6 +75,7 @@ export async function correctProjectExercise(
       student_answer: studentAnswer,
       source_mode: source.sourceMode,
       document_id: source.documentId,
+        include_documents: source.includeDocuments,
       source_question: source.sourceQuestion,
     }),
     signal: AbortSignal.timeout(90_000),

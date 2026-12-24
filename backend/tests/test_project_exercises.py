@@ -170,13 +170,14 @@ def test_generate_document_mode_uses_only_the_selected_document(exercise_client)
 
 
 def test_question_mode_passes_selected_question_without_document_sources(exercise_client) -> None:
-    _memory_chunk_stores[USER_ID] = InMemoryChunkStore([], default_owner_id=USER_ID)
+    captured_sources: list[RetrievedChunk] = []
     captured_question = ""
 
     class FakeGenerator:
         def generate_project_exercise(self, context, focus, sources, topic="", source_question=""):
             nonlocal captured_question
             captured_question = source_question
+            captured_sources.extend(sources)
             return GeneratedProjectExercise(
                 title="Transformer une question en exercice",
                 prompt="Comment répondre aux besoins associés à la question de départ ?",
@@ -193,11 +194,76 @@ def test_question_mode_passes_selected_question_without_document_sources(exercis
             "project_context": _project_context(),
             "source_mode": "question",
             "source_question": "Comment organiser les circulations de la maison ?",
+            "include_documents": False,
         },
     )
 
     assert response.status_code == 200
     assert captured_question == "Comment organiser les circulations de la maison ?"
+    assert captured_sources == []
+    assert response.json()["citations"] == []
+
+
+def test_question_mode_uses_documents_when_enabled(exercise_client) -> None:
+    captured_sources: list[RetrievedChunk] = []
+
+    class FakeGenerator:
+        def generate_project_exercise(self, context, focus, sources, topic="", source_question=""):
+            captured_sources.extend(sources)
+            return GeneratedProjectExercise(
+                title="Étudier la cour",
+                prompt="Comment la cour peut-elle organiser les usages du projet ?",
+                objective="Relier les usages aux espaces communs.",
+                difficulty="intermédiaire",
+                criteria=["Décrire un usage", "Justifier un choix"],
+                citation_refs=["S1"],
+            )
+
+    app.dependency_overrides[get_project_exercise_generator] = lambda: FakeGenerator()
+    response = exercise_client.post(
+        f"/v1/projects/{PROJECT_ID}/exercises/generate",
+        json={
+            "project_context": _project_context(),
+            "source_mode": "question",
+            "source_question": "Comment la cour peut-elle organiser les usages ?",
+            "include_documents": True,
+        },
+    )
+
+    assert response.status_code == 200
+    assert [source.metadata.source_id for source in captured_sources] == [DOCUMENT_ID]
+    assert response.json()["citations"][0]["source_id"] == DOCUMENT_ID
+
+
+def test_question_correction_does_not_retrieve_documents_when_disabled(exercise_client) -> None:
+    captured_sources: list[RetrievedChunk] = []
+
+    class FakeGenerator:
+        def correct_project_exercise(self, context, prompt, criteria, answer, sources):
+            captured_sources.extend(sources)
+            return GeneratedProjectExerciseCorrection(
+                feedback="Ta réponse répond directement à la question.",
+                strengths=["Tu justifies ton idée."],
+                next_steps=[],
+                citation_refs=[],
+            )
+
+    app.dependency_overrides[get_project_exercise_generator] = lambda: FakeGenerator()
+    response = exercise_client.post(
+        f"/v1/projects/{PROJECT_ID}/exercises/correction",
+        json={
+            "project_context": _project_context(),
+            "exercise_prompt": "Comment organiser les circulations de la maison ?",
+            "criteria": ["Proposer une organisation", "Justifier les choix"],
+            "student_answer": "Je sépare les circulations principales et secondaires.",
+            "source_mode": "question",
+            "source_question": "Comment organiser les circulations de la maison ?",
+            "include_documents": False,
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured_sources == []
     assert response.json()["citations"] == []
 
 

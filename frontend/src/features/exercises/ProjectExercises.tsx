@@ -51,6 +51,7 @@ export default function ProjectExercises({ project, documents, questions, onShow
   const [selectedDocumentId, setSelectedDocumentId] = useState("");
   const [selectedQuestionId, setSelectedQuestionId] = useState("custom");
   const [customQuestion, setCustomQuestion] = useState("");
+  const [includeDocuments, setIncludeDocuments] = useState(false);
   const questionInputRef = useRef<HTMLTextAreaElement>(null);
   const [topic, setTopic] = useState("");
   const [exercise, setExercise] = useState<ProjectExercise | null>(null);
@@ -105,6 +106,7 @@ export default function ProjectExercises({ project, documents, questions, onShow
       sourceMode,
       documentId: sourceMode === "document" ? selectedDocument?.id ?? null : null,
       sourceQuestion: sourceMode === "question" ? sourceQuestion : "",
+      includeDocuments: sourceMode !== "question" || includeDocuments,
     };
     try {
       const generatedExercise = await generateProjectExercise(project.id, projectContext, {
@@ -175,6 +177,10 @@ export default function ProjectExercises({ project, documents, questions, onShow
               {questions.map((question) => <option value={question.id} key={question.id}>{question.text}</option>)}
             </select>}
             {selectedQuestion ? <blockquote className="exercise-question-preview">{selectedQuestion.text}</blockquote> : <textarea ref={questionInputRef} id={questions.length ? undefined : "exercise-question-choice"} className="exercise-question-input" rows={3} maxLength={2000} value={customQuestion} onChange={(event) => { setCustomQuestion(event.target.value); clearExercise(); }} placeholder="Ex. Comment organiser les circulations dans ce projet ?" disabled={generating || correcting} />}
+                      <label className="exercise-documents-toggle">
+                        <input type="checkbox" checked={includeDocuments} onChange={(event) => { setIncludeDocuments(event.target.checked); clearExercise(); }} disabled={generating || correcting} />
+                        <span><b>Utiliser les documents du projet</b><small>Désactive pour une question générale, indépendante des documents.</small></span>
+                      </label>
           </div>}
           <div className="exercise-card-top exercise-type-field">
             <label className="exercise-focus" htmlFor="exercise-focus">TYPE D’EXERCICE</label>
@@ -233,11 +239,11 @@ export default function ProjectExercises({ project, documents, questions, onShow
             <div className="context-card-heading"><span className="context-icon context-icon-sage"><BookOpen size={16} /></span><span>CONTEXTE UTILISÉ</span></div>
             <h3>{project.name}</h3>
             <p>{project.project_type}{project.location ? ` · ${project.location}` : ""}</p>
-            <div className="source-count"><b>{sourceMode === "document" ? selectedDocument ? 1 : 0 : extractedDocuments.length}</b><span>{sourceMode === "document" ? "document sélectionné" : "documents extraits disponibles"}</span></div>
-            {extractedDocuments.length > 0 ? <div className="source-mini-list exercise-source-list">
+            <div className="source-count"><b>{sourceMode === "document" ? selectedDocument ? 1 : 0 : sourceMode === "question" && !includeDocuments ? 0 : extractedDocuments.length}</b><span>{sourceMode === "document" ? "document sélectionné" : sourceMode === "question" && !includeDocuments ? "documents non utilisés" : "documents extraits disponibles"}</span></div>
+            {extractedDocuments.length > 0 && !(sourceMode === "question" && !includeDocuments) ? <div className="source-mini-list exercise-source-list">
               {(sourceMode === "document" && selectedDocument ? [selectedDocument] : extractedDocuments).slice(0, 3).map((document) => <div className="source-mini" key={document.id}><span className="mini-file-icon"><FileText size={14} /></span><span><b>{document.name}</b><small>Texte extrait</small></span></div>)}
               {sourceMode !== "document" && extractedDocuments.length > 3 && <small className="exercise-source-more">Et {extractedDocuments.length - 3} autre(s) document(s) extrait(s)</small>}
-            </div> : <p className="exercise-source-empty">Le contexte du projet reste utilisable; les citations apparaîtront après extraction d’un document.</p>}
+            </div> : <p className="exercise-source-empty">{sourceMode === "question" && !includeDocuments ? "La question sera traitée sans consulter les documents du projet." : "Le contexte du projet reste utilisable; les citations apparaîtront après extraction d’un document."}</p>}
             <button className="context-link" type="button" onClick={onShowDocuments}>Gérer les documents <ArrowRight size={14} /></button>
           </div>
           <div className="teacher-note"><Sparkles size={16} /><p>Les citations montrent les passages utilisés. La correction accompagne ton raisonnement sans remplacer le retour de ton enseignant.</p></div>

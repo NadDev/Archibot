@@ -95,6 +95,7 @@ class ProjectExerciseGenerateRequest(BaseModel):
     source_mode: Literal["project", "document", "question"] = "project"
     document_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
     source_question: str = Field(default="", max_length=2000)
+    include_documents: bool = True
 
 
 class ProjectExerciseGenerateResponse(BaseModel):
@@ -115,6 +116,7 @@ class ProjectExerciseCorrectionRequest(BaseModel):
     source_mode: Literal["project", "document", "question"] = "project"
     document_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
     source_question: str = Field(default="", max_length=2000)
+    include_documents: bool = True
 
 
 class ProjectExerciseCorrectionResponse(BaseModel):

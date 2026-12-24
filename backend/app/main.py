@@ -432,12 +432,13 @@ def generate_project_exercise(
             status_code=422,
             detail="Cette question ne permet pas de créer un exercice d’architecture. Pose une question sur ton projet, ses usages ou un choix de conception.",
         )
+    use_documents = request.source_mode != "question" or request.include_documents
     sources = _retrieve_project_document_chunks(
         project_id,
         f"{context_text}\nObjectif: {request.focus}\nSujet: {topic}\nQuestion: {source_question}",
         user,
         document_id=request.document_id if request.source_mode == "document" else None,
-    )
+    ) if use_documents else []
     if request.source_mode == "document" and not sources:
         raise HTTPException(
             status_code=409,
@@ -483,12 +484,13 @@ def correct_project_exercise(
     source_question = request.source_question.strip()
     if request.source_mode == "document" and not request.document_id:
         raise HTTPException(status_code=422, detail="Le document de l'exercice est manquant.")
+    use_documents = request.source_mode != "question" or request.include_documents
     sources = _retrieve_project_document_chunks(
         project_id,
         f"{source_question}\n{request.exercise_prompt}\n{' '.join(request.criteria)}",
         user,
         document_id=request.document_id if request.source_mode == "document" else None,
-    )
+    ) if use_documents else []
     if request.source_mode == "document" and not sources:
         raise HTTPException(
             status_code=409,
